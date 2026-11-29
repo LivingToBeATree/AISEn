@@ -920,7 +920,8 @@ class FakeClient:
             raise chromadb.errors.NotFoundError("no such collection")
         self.deleted = name
         self.collection.records.clear()
-        self.collection.batches.clear()
+        # Keep batches as an operation history across collection replacement;
+        # records remain the source of truth for the collection's current rows.
 
     def get_or_create_collection(self, name, metadata):
         self.created_metadata = metadata
@@ -1306,6 +1307,10 @@ def test_build_index_skips_an_identical_stable_corpus(tmp_path):
     json_path = _write_json(tmp_path, n=2)
     client = FakeClient()
     ingest.build_index(json_path=json_path, model=FakeModel(), client=client)
+
+    # The first build intentionally deletes/recreates the empty test collection.
+    # Reset the observation so this assertion covers only the second invocation.
+    client.deleted = None
 
     model = CountingModel()
     batches_before = len(client.collection.batches)
@@ -1734,6 +1739,10 @@ def _completed(tmp_path, n=3, mutate=None):
     )
     collection = StampCollection(first.created_metadata)
     collection.batches = [dict(batch) for batch in first.collection.batches]
+    collection.records = {
+        record_id: dict(record)
+        for record_id, record in first.collection.records.items()
+    }
     if mutate is not None:
         mutate(collection)
     return json_path, collection, ReopenClient(collection=collection)
@@ -1782,6 +1791,8 @@ def test_different_hash_rebuilds_the_collection(tmp_path):
 def test_matching_hash_with_wrong_count_rebuilds(tmp_path):
     # The metadata says this corpus, but rows are missing: not the fast path.
     json_path, collection, client = _completed(tmp_path, n=4)
+    missing_batch = collection.batches[-1]
+    collection.delete(ids=missing_batch["ids"])
     collection.batches = collection.batches[:-1]  # one batch short
     before = len(collection.batches)
     assert collection.count() == 2
