@@ -211,13 +211,21 @@ def is_valid_record(metadata: dict) -> bool:
     )
 
 
-def record_to_item(metadata: dict) -> dict:
+def record_to_item(
+    metadata: dict,
+    *,
+    oai_identifier: str = "",
+    oai_datestamp: str = "",
+) -> dict:
+    """Convert OAI metadata while retaining the repository's stable record identity."""
     return {
         "title": _first(metadata.get("title")),
         "creators": _as_list(metadata.get("creator")),
         "description": _first(metadata.get("description")),
         "url": _record_url(metadata),
         "date": _first(metadata.get("date"), UNKNOWN_DATE),
+        "oai_identifier": oai_identifier,
+        "oai_datestamp": oai_datestamp,
     }
 
 
@@ -497,7 +505,9 @@ def harvest(
             except AttributeError:
                 continue  # a deleted record carries no metadata: not an error
 
-            identifier = getattr(getattr(record, "header", None), "identifier", "")
+            header = getattr(record, "header", None)
+            identifier = getattr(header, "identifier", "")
+            datestamp = getattr(header, "datestamp", "")
 
             # Both the filter and the mapping read fields that a broken record
             # can leave malformed (a non-list <dc:creator>, a value that is not
@@ -508,7 +518,11 @@ def harvest(
             try:
                 if not is_valid_record(metadata):
                     continue
-                item = record_to_item(metadata)
+                item = record_to_item(
+                    metadata,
+                    oai_identifier=identifier,
+                    oai_datestamp=datestamp,
+                )
             except Exception as error:  # noqa: BLE001 - any failure is one bad record
                 skipped += 1
                 log.warning(
