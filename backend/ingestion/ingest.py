@@ -1236,8 +1236,8 @@ def query_demo(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Harvest eprints, build the Chroma index, or run a sample query. "
-            "Run from backend/."
+            "Harvest eprints, build or incrementally update the Chroma index, "
+            "or run a sample query. Run from backend/."
         )
     )
     parser.add_argument("--harvest", action="store_true", help="harvest OAI-PMH into JSON")
@@ -1389,6 +1389,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 counts["documents"] = int(upsert_stats.get("documents") or 0)
                 counts["documents_unchanged"] = int(upsert_stats.get("unchanged") or 0)
+                counts["documents_reembedded"] = int(upsert_stats.get("reembedded") or 0)
+                counts["documents_metadata_updated"] = int(
+                    upsert_stats.get("metadata_updated") or 0
+                )
                 if "device" in upsert_stats:
                     counts["device"] = upsert_stats["device"]
                 log.info(
@@ -1396,6 +1400,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     extra={"extra_data": {
                         "stage": "upsert",
                         "updated": counts["documents_updated"],
+                        "reembedded": counts["documents_reembedded"],
+                        "metadata_updated": counts["documents_metadata_updated"],
                         "unchanged": counts["documents_unchanged"],
                         "documents": counts["documents"],
                         "took": _format_duration(elapsed()),
