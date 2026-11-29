@@ -673,6 +673,11 @@ def incremental_harvest(
         existing_items = []
     if not isinstance(existing_items, list):
         raise ValueError(f"{output} must contain a JSON list of harvested records.")
+    if not existing_items:
+        raise ValueError(
+            "documents.json has no baseline records. Run a full --all harvest "
+            "and stable-ID index build before the first --sync."
+        )
 
     positions: dict[str, int] = {}
     for position, item in enumerate(existing_items):
@@ -759,6 +764,17 @@ def incremental_harvest(
                 "OAI datestamp granularity changed; restarting the date window "
                 "from earliestDatestamp"
             )
+
+    if from_at > now_value:
+        log.warning(
+            "saved OAI checkpoint is ahead of the current clock; "
+            "restarting from earliestDatestamp"
+        )
+        from_at = earliest_at
+    if from_at > now_value:
+        raise ValueError(
+            "OAI-PMH earliestDatestamp is later than the current UTC clock."
+        )
 
     from_stamp = _format_oai_datestamp(from_at, granularity)
     deleted_policy = str(getattr(identify, "deletedRecord", "") or "unknown")
