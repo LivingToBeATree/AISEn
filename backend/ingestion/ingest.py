@@ -772,6 +772,7 @@ def incremental_harvest(
     skipped = 0
     tombstones = 0
     invalid = 0
+    records_seen = 0
     records = client.ListRecords(
         **{
             "metadataPrefix": "oai_dc",
@@ -782,6 +783,7 @@ def incremental_harvest(
 
     try:
         for record in records:
+            records_seen += 1
             header = getattr(record, "header", None)
             identifier = str(getattr(header, "identifier", "") or "").strip()
             if not identifier:
@@ -802,11 +804,14 @@ def incremental_harvest(
                     changes[identifier] = None
                     invalid += 1
                     continue
-                changes[identifier] = record_to_item(
+                item = record_to_item(
                     metadata,
                     oai_identifier=identifier,
                     oai_datestamp=datestamp,
                 )
+                old_position = positions.get(identifier)
+                if old_position is None or existing_items[old_position] != item:
+                    changes[identifier] = item
             except Exception as error:  # noqa: BLE001 - checkpoint must not pass a bad record
                 raise ValueError(
                     "Could not process OAI record {}: {}: {}".format(
@@ -829,7 +834,7 @@ def incremental_harvest(
     }
     result = {
         "deleted_identifiers": deleted_identifiers,
-        "records_seen": len(changes),
+        "records_seen": records_seen,
         "records_added": added,
         "records_removed": removed_count,
         "tombstones": tombstones,
