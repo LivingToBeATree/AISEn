@@ -484,6 +484,12 @@ class FakeCollection:
                 "document": document,
             }
 
+    def update(self, ids, metadatas):
+        for record_id, metadata in zip(ids, metadatas):
+            if record_id not in self.records:
+                raise ValueError(f"unknown ID: {record_id}")
+            self.records[record_id]["metadata"] = metadata
+
     def get(self, ids=None, include=None):
         selected = list(self.records) if ids is None else [
             record_id for record_id in ids if record_id in self.records
@@ -659,6 +665,9 @@ class CountingClient(FakeClient):
                     metadatas=metadatas,
                     documents=documents,
                 )
+
+            def update(self, ids, metadatas):
+                collection.update(ids=ids, metadatas=metadatas)
 
         return Guarded()
 
@@ -949,6 +958,39 @@ def test_upsert_index_updates_only_changed_and_new_records(tmp_path):
     assert client.collection.records[original_ids[0]]["document"] == (
         "Judul 0. abstrak yang telah diperbarui"
     )
+
+
+
+
+
+def test_upsert_index_updates_metadata_without_reembedding_text(tmp_path):
+    json_path = _write_json(tmp_path, n=1)
+    client = FakeClient()
+    ingest.build_index(json_path=json_path, model=FakeModel(), client=client)
+    record_id = next(iter(client.collection.records))
+
+    data = json.loads(json_path.read_text(encoding="utf-8"))
+    data[0]["creators"] = ["Author Baru"]
+    data[0]["date"] = "2026"
+    data[0]["oai_datestamp"] = "2026-11-29"
+    json_path.write_text(json.dumps(data), encoding="utf-8")
+
+    model = CountingModel()
+    stats = {}
+    updated = ingest.upsert_index(
+        json_path=json_path,
+        model=model,
+        client=client,
+        stats=stats,
+    )
+
+    assert updated == 1
+    assert model.calls == []
+    assert stats["metadata_updated"] == 1
+    assert stats["reembedded"] == 0
+    stored = client.collection.records[record_id]["metadata"]
+    assert stored["creators"] == "Author Baru"
+    assert stored["date"] == "2026"
 
 
 def test_upsert_index_skips_unchanged_records_without_loading_model(tmp_path):
