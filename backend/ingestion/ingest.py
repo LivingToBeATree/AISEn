@@ -616,6 +616,9 @@ def _index_payload(item: dict) -> tuple[str, dict]:
         "oai_identifier": str(item.get("oai_identifier") or ""),
         "oai_datestamp": str(item.get("oai_datestamp") or ""),
     }
+    metadata["content_hash"] = hashlib.sha256(
+        document.encode("utf-8")
+    ).hexdigest()
     fingerprint_input = json.dumps(
         {"document": document, "metadata": metadata},
         ensure_ascii=False,
@@ -629,19 +632,11 @@ def _index_payload(item: dict) -> tuple[str, dict]:
 
 
 def _corpus_fingerprint(documents: Sequence[str]) -> str:
-    """Identify the corpus a build was started from by the text it embeds.
+    """Fingerprint an ordered sequence of stable record IDs and record hashes.
 
-    A resumed build must not mix vectors from two different harvests: the ids
-    are positional (`doc_<index>`), so re-harvesting can rename what `doc_7`
-    means. Only the embedded text goes in, in corpus order, so a change to
-    `creators`, `date` or `url` alone does not invalidate the index while any
-    change to what a vector was computed from does.
-
-    The text is hashed with NUL separators (`\\x00` cannot occur inside a
-    title or abstract), so the hash covers both the strings and their order and
-    one string cannot shift into the next. An identical re-harvest therefore
-    compares equal on purpose: the bytes of `data/documents.json` may differ
-    (mtime always does), but what the index would contain does not.
+    NUL separators prevent adjacent values from becoming ambiguous. The caller
+    includes each source ID and its content/metadata hash, so metadata-only
+    changes invalidate a partial full-index build.
     """
     digest = hashlib.sha256()
     for text in documents:
@@ -845,12 +840,10 @@ def build_index(
       collection are read back and skipped, so an interrupted insert resumes
       without re-embedding anything.
 
-    A resume is only allowed when the state names the same corpus (hash of the
-    embedded titles and abstracts) and the same model. Anything else --
-    including `--fresh`, which is the only way to force a rebuild -- deletes the
-    collection and starts over: `doc_<index>` ids are positional, so mixing
-    vectors from two harvests would silently attach the wrong abstract to a
-    vector.
+    A resume is only allowed when the state names the same ordered set of
+    stable record IDs and metadata hashes, and the same model. Anything else --
+    including `--fresh` -- deletes the collection and starts over, preventing
+    vectors cached for one harvest from being attached to another record.
 
     A completed build leaves no resume state behind, so the collection's own
     `corpus_hash` metadata answers "which corpus is in here". When it matches
@@ -887,7 +880,7 @@ def build_index(
     # Built once, then both hashed and embedded: `documents` is exactly what the
     # vectors are computed from, and the fingerprint only needs that.
     fingerprint = _corpus_fingerprint([
-        f"{record_id}\\x00{metadata['record_hash']}"
+        f"{record_id}:{metadata['record_hash']}"
         for record_id, metadata in zip(ids, metadatas)
     ])
 
@@ -948,11 +941,9 @@ def build_index(
         }},
     )
 
-    # The vector cache is valid whenever it was written for this exact corpus
-    # and model, whichever phase was interrupted: an insert-phase kill leaves a
-    # *complete* cache behind, and re-encoding those rows would throw away the
-    # cheapest resume the system has. Anything else is wiped, because appending
-    # new rows onto a foreign cache would misalign it against `doc_<index>`.
+    # The vector cache is valid whenever it was written for this exact ordered
+    # record set and model. Its rows align with this build's ordered ID list;
+    # the fingerprint prevents vectors from another harvest being reused.
     cached: list[list[float]] = []
     state_matches = previous is not None and (
         previous.get("fingerprint"),
@@ -1126,6 +1117,7 @@ def upsert_index(
         prepared.append((record_id, document, metadata))
 
     changed: list[tuple[str, str, dict]] = []
+    metadata_only: list[tuple[str, dict]] = []
     unchanged = 0
     for start in range(0, len(prepared), batch_size):
         window = prepared[start : start + batch_size]
@@ -1138,8 +1130,17 @@ def upsert_index(
             previous = stored.get(record_id) or {}
             if previous.get("record_hash") == metadata["record_hash"]:
                 unchanged += 1
+            elif previous.get("content_hash") == metadata["content_hash"]:
+                metadata_only.append((record_id, metadata))
             else:
                 changed.append((record_id, document, metadata))
+
+    for start in range(0, len(metadata_only), batch_size):
+        window = metadata_only[start : start + batch_size]
+        collection.update(
+            ids=[record_id for record_id, _ in window],
+            metadatas=[metadata for _, metadata in window],
+        )
 
     if changed:
         if model is None:
@@ -1173,19 +1174,23 @@ def upsert_index(
 
     if stats is not None:
         stats.update({
-            "updated": len(changed),
+            "updated": len(changed) + len(metadata_only),
+            "reembedded": len(changed),
+            "metadata_updated": len(metadata_only),
             "unchanged": unchanged,
             "documents": collection.count(),
         })
     log.info(
         "index upsert complete",
         extra={"extra_data": {
-            "updated": len(changed),
+            "updated": len(changed) + len(metadata_only),
+            "reembedded": len(changed),
+            "metadata_updated": len(metadata_only),
             "unchanged": unchanged,
             "documents": collection.count(),
         }},
     )
-    return len(changed)
+    return len(changed) + len(metadata_only)
 
 
 def query_demo(
