@@ -73,6 +73,7 @@ services:
   #   docker compose -f docker/docker-compose.yml --env-file .env --profile tools run --rm tools --query "..."
   tools:
     profiles: ["tools"]
+    image: aisen-tools:latest
     build:
       context: ..
       dockerfile: docker/Dockerfile
@@ -141,9 +142,13 @@ services:
         max-size: "10m"
         max-file: "3"
 
-  # Docker job scheduler. Scheduled job labels will be added once the
-  # incremental ingestion command is ready to run safely on a schedule.
+  # Opt-in scheduler: normal `docker compose up` leaves this service stopped.
+  # Enable it only after the baseline, manual --sync, and tests are verified:
+  #   docker compose -f docker/docker-compose.yml --env-file .env --profile scheduled up -d ofelia
+  # Ofelia reads job-run labels from its own container and launches a one-shot
+  # aisen-tools container. Build that image first with --profile tools build tools.
   ofelia:
+    profiles: ["scheduled"]
     image: mcuadros/ofelia:0.3.22
     container_name: aisen-ofelia
     command: daemon --docker
@@ -152,6 +157,20 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     environment:
       TZ: ${TZ:-Asia/Jakarta}
+    labels:
+      ofelia.enabled: "true"
+      ofelia.job-run.aisen-incremental-sync.schedule: "${OFELIA_SYNC_SCHEDULE:-0 0 2 * * *}"
+      ofelia.job-run.aisen-incremental-sync.image: "aisen-tools:latest"
+      ofelia.job-run.aisen-incremental-sync.command: "python -m ingestion.ingest --sync"
+      # Mount only data/, not the whole backend: this preserves the image's
+      # /app/docker-entrypoint.sh while sharing Chroma, documents, and checkpoints.
+      ofelia.job-run.aisen-incremental-sync.volume: >-
+        ["${PWD:?Run Compose from backend/}/data:/app/data:rw", "aisen_model_cache:/model-cache:rw"]
+      # The run-once container does not inherit env_file from Compose services.
+      # Pass the ingestion settings explicitly using Compose interpolation.
+      ofelia.job-run.aisen-incremental-sync.environment: >-
+        ["TZ=${TZ:-Asia/Jakarta}", "EMBED_DEVICE=cpu", "EMBEDDING_MODEL=${EMBEDDING_MODEL:-sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2}", "CHROMA_DB_PATH=${CHROMA_DB_PATH:-./data/vector_db}", "CHROMA_COLLECTION=${CHROMA_COLLECTION:-undip_research_search}", "OAI_ENDPOINT=${OAI_ENDPOINT:-https://eprints2.undip.ac.id/cgi/oai2}", "INGEST_TARGET=${INGEST_TARGET:-1000}", "INGEST_JSON_PATH=${INGEST_JSON_PATH:-data/documents.json}", "INSERT_BATCH_SIZE=${INSERT_BATCH_SIZE:-1000}", "EMBED_BATCH_SIZE=${EMBED_BATCH_SIZE:-64}", "EMBED_CHUNK_SIZE=${EMBED_CHUNK_SIZE:-5000}", "MIN_DESCRIPTION_CHARS=${MIN_DESCRIPTION_CHARS:-50}", "TEMP_DIR=${TEMP_DIR:-data/temp}", "PROGRESS_EVERY=${PROGRESS_EVERY:-250}", "LOG_LEVEL=${LOG_LEVEL:-INFO}", "LOG_FORMAT=${LOG_FORMAT:-text}", "LOG_FILE=${LOG_FILE:-logs/aisen.log}", "SEARCH_N_RESULTS=${SEARCH_N_RESULTS:-100}", "SUMMARY_TOP_K=${SUMMARY_TOP_K:-5}", "LLM_TIMEOUT_SECONDS=${LLM_TIMEOUT_SECONDS:-15}", "THRESHOLD_MIN=${THRESHOLD_MIN:-0.1}", "THRESHOLD_MAX=${THRESHOLD_MAX:-0.9}", "THRESHOLD_DEFAULT=${THRESHOLD_DEFAULT:-0.60}", "CORS_ALLOW_ORIGINS=${CORS_ALLOW_ORIGINS:-*}"]
+      ofelia.job-run.aisen-incremental-sync.no-overlap: "true"
     restart: unless-stopped
     logging:
       driver: json-file
