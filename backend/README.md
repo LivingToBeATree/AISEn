@@ -163,9 +163,39 @@ docker compose -f docker/docker-compose.yml --env-file .env --profile tools run 
 ```
 
 An unchanged record is skipped. A metadata-only change updates Chroma metadata
-without re-embedding the abstract. This is incremental **indexing** only: the
-harvester still needs a separate incremental OAI-PMH step to refresh
-`documents.json`, and deleted-record handling is not implemented yet.
+without re-embedding the abstract.
+
+### Incremental OAI-PMH sync
+
+Before the first sync, establish a complete baseline with OAI identifiers and a
+stable-ID Chroma collection. For the full repository, make sure
+`INGEST_TARGET` is high enough (the current corpus is about 48,000 records), then
+run the full harvest and index once:
+
+```bash
+docker compose -f docker/docker-compose.yml --env-file .env --profile tools run --rm tools --all --target 48000
+```
+
+After that, run:
+
+```bash
+docker compose -f docker/docker-compose.yml --env-file .env --profile tools run --rm tools --sync
+```
+
+`--sync` reads the OAI-PMH `Identify` response to choose the repository's
+declared datestamp granularity, then requests `ListRecords` with an overlapping
+two-day `from` window. It merges changes into `data/documents.json`, upserts
+changed records, removes returned tombstones from Chroma, and only then saves
+the checkpoint in `data/temp/oai_sync_state.json`. A pending change journal in
+`data/temp/oai_sync_pending.json` makes interrupted updates replayable.
+
+Deletion detection depends on the repository's `deletedRecord` policy. A policy
+of `no` means OAI-PMH cannot report withdrawals; `transient` tombstones are
+not guaranteed to remain available indefinitely. The actual Undip policy and
+granularity are checked at runtime by `--sync`.
+
+Ofelia is included in Compose, but its scheduled job is not configured yet.
+Until that is added and the live sync is verified, run `--sync` manually.
 
 For a demo, running uvicorn directly is simpler and has fewer moving parts.
 
@@ -603,12 +633,13 @@ docker compose -f docker/docker-compose.yml --env-file .env --profile tools run 
   [Why the default is 0.60](#why-the-default-is-060).
 - **No authentication or rate limiting.** Anyone who can reach the port can spend
   Gemini quota.
-- **Incremental harvesting and deletions are not implemented yet.**
-  `--upsert` can update or add individual records already present in
-  `data/documents.json`, using stable OAI IDs. Metadata-only changes do not
-  require re-embedding. A full `--index` rebuild is required once to migrate an
-  older positional-ID collection; removed or OAI-deleted records are not yet
-  removed from Chroma.
+- **Ofelia scheduling is not configured yet.** The Compose service is
+  present, and `--sync` is available, but no automatic job label is enabled.
+- **Deletion detection depends on OAI policy.** A repository policy of `no`
+  prevents OAI-PMH from reporting deletions; a `transient` policy does not
+  guarantee tombstones remain available indefinitely.
+- **One-time stable-ID migration.** An older positional-ID Chroma collection
+  must be rebuilt with `--index` before `--upsert` or `--sync` can update it.
 - **One process, one worker.** The model is loaded once per process.
 - **No CI, linter, or lockfile.** Dependencies are range-pinned only.
 
