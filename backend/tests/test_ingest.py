@@ -820,6 +820,10 @@ class FakeCollection:
                 raise ValueError(f"unknown ID: {record_id}")
             self.records[record_id]["metadata"] = metadata
 
+    def delete(self, ids):
+        for record_id in ids:
+            self.records.pop(record_id, None)
+
     def get(self, ids=None, include=None):
         selected = list(self.records) if ids is None else [
             record_id for record_id in ids if record_id in self.records
@@ -998,6 +1002,9 @@ class CountingClient(FakeClient):
 
             def update(self, ids, metadatas):
                 collection.update(ids=ids, metadatas=metadatas)
+
+            def delete(self, ids):
+                collection.delete(ids=ids)
 
         return Guarded()
 
@@ -1361,6 +1368,27 @@ def test_upsert_index_refuses_legacy_positional_collection(tmp_path):
             model=FakeModel(),
             client=LegacyClient(),
         )
+
+
+
+
+
+def test_delete_index_records_removes_only_existing_oai_ids(tmp_path):
+    json_path = _write_json(tmp_path, n=2)
+    client = FakeClient()
+    ingest.build_index(json_path=json_path, model=FakeModel(), client=client)
+
+    removed = ingest.delete_index_records(
+        ["oai:test:0", "oai:test:missing"],
+        client=client,
+    )
+
+    assert removed == 1
+    assert client.collection.count() == 1
+    assert ingest._record_id(
+        {"oai_identifier": "oai:test:0"}, 0
+    ) not in client.collection.records
+
 
 
 def test_build_index_uses_stable_oai_ids(tmp_path):
