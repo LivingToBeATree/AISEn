@@ -8,10 +8,14 @@ from ingestion import ingest
 
 
 class FakeRecord:
-    def __init__(self, metadata, identifier=None):
+    def __init__(self, metadata, identifier=None, datestamp=None):
         self.metadata = metadata
-        if identifier is not None:
-            self.header = type("Header", (), {"identifier": identifier})()
+        if identifier is not None or datestamp is not None:
+            self.header = type(
+                "Header",
+                (),
+                {"identifier": identifier, "datestamp": datestamp},
+            )()
 
 
 def make_metadata(title, description, url="http://x/1.pdf", creators=None, date=None):
@@ -156,6 +160,23 @@ def test_harvest_journals_records_and_writes_output(tmp_path):
     # ...but it must not leak into the document the index build consumes.
     output = json.loads((tmp_path / "clean.json").read_text(encoding="utf-8"))
     assert all("_identifier" not in item for item in output)
+
+def test_harvest_preserves_oai_identity_and_datestamp(tmp_path):
+    record = FakeRecord(
+        make_metadata("Record A", "a" * 60),
+        identifier="oai:eprints2.undip.ac.id:12345",
+        datestamp="2026-11-28",
+    )
+
+    items = harvest_into(tmp_path, target=10, records=[record])
+
+    assert items[0]["oai_identifier"] == "oai:eprints2.undip.ac.id:12345"
+    assert items[0]["oai_datestamp"] == "2026-11-28"
+
+    output = json.loads((tmp_path / "clean.json").read_text(encoding="utf-8"))
+    assert output[0]["oai_identifier"] == "oai:eprints2.undip.ac.id:12345"
+    assert output[0]["oai_datestamp"] == "2026-11-28"
+
 
 
 def test_harvest_resumes_from_the_journal_without_refetching(tmp_path):
