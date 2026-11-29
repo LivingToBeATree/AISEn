@@ -593,6 +593,42 @@ def sync_state_path(temp_dir: str | Path | None = None) -> Path:
     return Path(temp_dir or SETTINGS.temp_dir) / "oai_sync_state.json"
 
 
+def sync_pending_path(temp_dir: str | Path | None = None) -> Path:
+    """Durable changes waiting for their Chroma updates and checkpoint commit."""
+    return Path(temp_dir or SETTINGS.temp_dir) / "oai_sync_pending.json"
+
+
+def _merge_oai_changes(
+    existing_items: list[dict],
+    changes: dict[str, dict | None],
+) -> tuple[list[dict], int, int]:
+    """Apply changed records and tombstones to the current JSON corpus."""
+    positions = {
+        str(item.get("oai_identifier") or "").strip(): index
+        for index, item in enumerate(existing_items)
+    }
+    merged = list(existing_items)
+    added = 0
+    removed: set[str] = set()
+    for identifier, item in changes.items():
+        position = positions.get(identifier)
+        if item is None:
+            if position is not None:
+                removed.add(identifier)
+            continue
+        if position is None:
+            merged.append(item)
+            added += 1
+        else:
+            merged[position] = item
+    if removed:
+        merged = [
+            item for item in merged
+            if str(item.get("oai_identifier") or "").strip() not in removed
+        ]
+    return merged, added, len(removed)
+
+
 def _parse_oai_datestamp(value: str, granularity: str) -> datetime:
     """Parse a datestamp using the granularity advertised by Identify."""
     if granularity == OAI_DAY_GRANULARITY:
@@ -653,6 +689,35 @@ def incremental_harvest(
                 f"Existing documents.json contains duplicate OAI identifier {identifier!r}."
             )
         positions[identifier] = position
+
+    pending_file = sync_pending_path(temp_dir)
+    if pending_file.exists():
+        pending = _load_harvest_state(pending_file)
+        if not pending or pending.get("endpoint") != endpoint:
+            raise ValueError(
+                "A pending OAI sync belongs to a different endpoint or is unreadable. "
+                "Review TEMP_DIR/oai_sync_pending.json before continuing."
+            )
+        pending_changes = {
+            entry["identifier"]: entry["item"]
+            for entry in pending.get("changes", [])
+        }
+        merged, _, _ = _merge_oai_changes(existing_items, pending_changes)
+        _atomic_write(out, json.dumps(merged, ensure_ascii=False, indent=2))
+        result = dict(pending["result"])
+        result["state"] = pending["state"]
+        if stats is not None:
+            stats.update(result)
+            stats.pop("state", None)
+            stats.pop("deleted_identifiers", None)
+        log.info(
+            "replayed pending incremental OAI sync",
+            extra={"extra_data": {
+                key: value for key, value in result.items()
+                if key not in {"state", "deleted_identifiers"}
+            }},
+        )
+        return result
 
     state_file = sync_state_path(temp_dir)
     previous_state = _load_harvest_state(state_file)
@@ -751,28 +816,10 @@ def incremental_harvest(
     except NoRecordsMatch:
         log.info("incremental harvest found no matching OAI records")
 
-    merged = list(existing_items)
-    added = 0
-    removed_identifiers: set[str] = set()
-    for identifier, item in changes.items():
-        old_position = positions.get(identifier)
-        if item is None:
-            if old_position is not None:
-                removed_identifiers.add(identifier)
-            continue
-        if old_position is None:
-            merged.append(item)
-            added += 1
-        else:
-            merged[old_position] = item
-
-    if removed_identifiers:
-        merged = [
-            item for item in merged
-            if str(item.get("oai_identifier") or "").strip() not in removed_identifiers
-        ]
-
-    _atomic_write(out, json.dumps(merged, ensure_ascii=False, indent=2))
+    merged, added, removed_count = _merge_oai_changes(existing_items, changes)
+    deleted_identifiers = sorted(
+        identifier for identifier, item in changes.items() if item is None
+    )
     next_state = {
         "endpoint": endpoint,
         "granularity": granularity,
@@ -781,11 +828,10 @@ def incremental_harvest(
         "updated_at": _utc_now(),
     }
     result = {
-        "state": next_state,
-        "deleted_identifiers": sorted(removed_identifiers),
+        "deleted_identifiers": deleted_identifiers,
         "records_seen": len(changes),
         "records_added": added,
-        "records_removed": len(removed_identifiers),
+        "records_removed": removed_count,
         "tombstones": tombstones,
         "invalid": invalid,
         "skipped": skipped,
@@ -795,6 +841,25 @@ def incremental_harvest(
         "deleted_record_policy": deleted_policy,
         "documents": len(merged),
     }
+
+    # Persist the exact change set before replacing documents.json. If anything
+    # fails later, the next run replays this journal without re-querying OAI.
+    pending_payload = {
+        "endpoint": endpoint,
+        "state": next_state,
+        "changes": [
+            {"identifier": identifier, "item": item}
+            for identifier, item in changes.items()
+        ],
+        "result": result,
+    }
+    _atomic_write(
+        pending_file,
+        json.dumps(pending_payload, ensure_ascii=False, indent=2) + "\n",
+    )
+    _atomic_write(out, json.dumps(merged, ensure_ascii=False, indent=2))
+
+    result["state"] = next_state
     if stats is not None:
         stats.update(result)
         stats.pop("state", None)
@@ -816,6 +881,7 @@ def save_incremental_sync_state(
     """Commit the OAI checkpoint after the JSON and Chroma stores both succeed."""
     path = sync_state_path(temp_dir)
     _atomic_write(path, json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+    sync_pending_path(temp_dir).unlink(missing_ok=True)
 
 
 def delete_index_records(
