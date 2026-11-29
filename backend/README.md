@@ -152,6 +152,21 @@ docker compose -f docker/docker-compose.yml --env-file .env --profile tools run 
 is the Docker-only path: no `pip install`, and `--query` uses the same
 `rank_results()` as `POST /search`, so its scores match the API exactly.
 
+
+For the one-time migration from an older positional-ID collection, run a full
+index build once. After that, `--upsert` updates or adds only records present in
+`data/documents.json` whose searchable content or metadata has changed:
+
+```bash
+docker compose -f docker/docker-compose.yml --env-file .env --profile tools run --rm tools --index
+docker compose -f docker/docker-compose.yml --env-file .env --profile tools run --rm tools --upsert
+```
+
+An unchanged record is skipped. A metadata-only change updates Chroma metadata
+without re-embedding the abstract. This is incremental **indexing** only: the
+harvester still needs a separate incremental OAI-PMH step to refresh
+`documents.json`, and deleted-record handling is not implemented yet.
+
 For a demo, running uvicorn directly is simpler and has fewer moving parts.
 
 ## Configuration
@@ -194,7 +209,8 @@ need. `.env.example` is the full inventory with the reasoning for each value.
 
 Ingestion flags (`--target`, `--endpoint`, `--json`, `--db`, `--progress-every`,
 `--embed-chunk-size`, `--fresh`) still override the corresponding variables for a
-single run. `--fresh` is also the only flag without an environment equivalent:
+single run. The `--upsert` flag selects the incremental index-update path; it
+requires an index previously built with stable OAI record IDs. `--fresh` is also the only flag without an environment equivalent:
 it exists to discard `TEMP_DIR`, so it is a per-run decision, not configuration.
 
 Invalid combinations stop the process at import time with a message naming the
@@ -587,10 +603,12 @@ docker compose -f docker/docker-compose.yml --env-file .env --profile tools run 
   [Why the default is 0.60](#why-the-default-is-060).
 - **No authentication or rate limiting.** Anyone who can reach the port can spend
   Gemini quota.
-- **No incremental ingestion.** `python -m ingestion.ingest --index` resumes an
-  interrupted build, but cannot change one record: there is no way to update or
-  delete individual documents. A rerun over unchanged embedded text is a no-op
-  that logs `index up to date`.
+- **Incremental harvesting and deletions are not implemented yet.**
+  `--upsert` can update or add individual records already present in
+  `data/documents.json`, using stable OAI IDs. Metadata-only changes do not
+  require re-embedding. A full `--index` rebuild is required once to migrate an
+  older positional-ID collection; removed or OAI-deleted records are not yet
+  removed from Chroma.
 - **One process, one worker.** The model is loaded once per process.
 - **No CI, linter, or lockfile.** Dependencies are range-pinned only.
 
