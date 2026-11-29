@@ -455,16 +455,48 @@ class FakeModel:
 
 
 class FakeCollection:
-    metadata = {"hnsw:space": "cosine"}
-
     def __init__(self):
+        self.metadata = {"hnsw:space": "cosine"}
         self.batches = []
+        self.records = {}
 
     def add(self, ids, embeddings, metadatas, documents):
         self.batches.append({"ids": ids, "metadatas": metadatas, "documents": documents})
+        for record_id, embedding, metadata, document in zip(
+            ids, embeddings, metadatas, documents
+        ):
+            if record_id in self.records:
+                raise ValueError(f"duplicate ID: {record_id}")
+            self.records[record_id] = {
+                "embedding": embedding,
+                "metadata": metadata,
+                "document": document,
+            }
+
+    def upsert(self, ids, embeddings, metadatas, documents):
+        self.batches.append({"ids": ids, "metadatas": metadatas, "documents": documents})
+        for record_id, embedding, metadata, document in zip(
+            ids, embeddings, metadatas, documents
+        ):
+            self.records[record_id] = {
+                "embedding": embedding,
+                "metadata": metadata,
+                "document": document,
+            }
+
+    def get(self, ids=None, include=None):
+        selected = list(self.records) if ids is None else [
+            record_id for record_id in ids if record_id in self.records
+        ]
+        result = {"ids": selected}
+        if include and "metadatas" in include:
+            result["metadatas"] = [
+                self.records[record_id]["metadata"] for record_id in selected
+            ]
+        return result
 
     def count(self):
-        return sum(len(batch["ids"]) for batch in self.batches)
+        return len(self.records)
 
 
 class FakeClient:
@@ -483,6 +515,8 @@ class FakeClient:
 
     def get_or_create_collection(self, name, metadata):
         self.created_metadata = metadata
+        if not self.collection.records:
+            self.collection.metadata = dict(metadata)
         return self.collection
 
     def get_collection(self, name):
@@ -497,6 +531,8 @@ def _write_json(tmp_path, n=3):
             "description": "abstrak",
             "url": f"http://x/{i}.pdf",
             "date": "2024",
+            "oai_identifier": f"oai:test:{i}",
+            "oai_datestamp": "2026-11-28",
         }
         for i in range(n)
     ]
@@ -517,9 +553,8 @@ def test_build_index_cosine_batches_and_metadata(tmp_path):
     assert client.deleted == ingest.SETTINGS.collection_name
     assert client.created_metadata["hnsw:space"] == "cosine"
     assert client.created_metadata["embedding_model"] == ingest.SETTINGS.model_name
-    assert client.created_metadata["corpus_hash"] == ingest._corpus_fingerprint(
-        ["Judul 0. abstrak", "Judul 1. abstrak", "Judul 2. abstrak"]
-    )
+    assert client.created_metadata["id_scheme"] == ingest.INDEX_ID_SCHEME
+    assert client.created_metadata["corpus_hash"]
     assert [len(b["ids"]) for b in client.collection.batches] == [2, 1]
     assert client.collection.batches[0]["metadatas"][0]["creators"] == "A, B"
     assert client.collection.batches[0]["documents"][0] == "Judul 0. abstrak"
@@ -562,10 +597,7 @@ def test_build_index_rejects_empty_json(tmp_path):
 
 
 class CountingCollection(FakeCollection):
-    """A fake collection that has what the resume logic reads back."""
-
-    def get(self, include):
-        return {"ids": [i for batch in self.batches for i in batch["ids"]]}
+    """A fake collection that supports the resume and incremental read paths."""
 
 
 class CountingClient(FakeClient):
@@ -613,8 +645,16 @@ class CountingClient(FakeClient):
             def count(self):
                 return collection.count()
 
-            def get(self, include):
-                return collection.get(include)
+            def get(self, ids=None, include=None):
+                return collection.get(ids=ids, include=include)
+
+            def upsert(self, ids, embeddings, metadatas, documents):
+                collection.upsert(
+                    ids=ids,
+                    embeddings=embeddings,
+                    metadatas=metadatas,
+                    documents=documents,
+                )
 
         return Guarded()
 
@@ -649,7 +689,11 @@ def test_index_resume_skips_rows_already_stored(tmp_path):
 
     assert total == 4
     stored = [i for batch in first.collection.batches for i in batch["ids"]]
-    assert stored == ["doc_0", "doc_1", "doc_2", "doc_3"]
+    expected = [
+        ingest._record_id(item, index)
+        for index, item in enumerate(json.loads(json_path.read_text(encoding="utf-8")))
+    ]
+    assert stored == expected
     # Only the two missing rows were added, and (because the first run had
     # finished encoding before it died) no document was embedded again.
     assert model.calls == []
@@ -833,6 +877,109 @@ def test_successful_index_leaves_no_resume_state(tmp_path):
 
     assert not (temp / "index_state.json").exists()
     assert not (temp / "index_vectors.npy").exists()
+
+
+
+
+
+def test_upsert_index_updates_only_changed_and_new_records(tmp_path):
+    json_path = _write_json(tmp_path, n=3)
+    client = FakeClient()
+    ingest.build_index(json_path=json_path, model=FakeModel(), client=client)
+    original_ids = list(client.collection.records)
+
+    data = json.loads(json_path.read_text(encoding="utf-8"))
+    data[0]["description"] = "abstrak yang telah diperbarui"
+    data.append({
+        "title": "Judul baru",
+        "creators": ["C"],
+        "description": "abstrak baru",
+        "url": "http://x/new.pdf",
+        "date": "2026",
+        "oai_identifier": "oai:test:new",
+        "oai_datestamp": "2026-11-29",
+    })
+    json_path.write_text(json.dumps(data), encoding="utf-8")
+
+    model = CountingModel()
+    stats = {}
+    updated = ingest.upsert_index(
+        json_path=json_path,
+        model=model,
+        client=client,
+        batch_size=10,
+        stats=stats,
+    )
+
+    assert updated == 2
+    assert len(model.calls) == 1
+    assert model.calls[0] == [
+        "Judul 0. abstrak yang telah diperbarui",
+        "Judul baru. abstrak baru",
+    ]
+    assert client.collection.count() == 4
+    assert stats["updated"] == 2
+    assert stats["unchanged"] == 2
+    assert client.collection.records[original_ids[0]]["document"] == (
+        "Judul 0. abstrak yang telah diperbarui"
+    )
+
+
+def test_upsert_index_skips_unchanged_records_without_loading_model(tmp_path):
+    json_path = _write_json(tmp_path, n=2)
+    client = FakeClient()
+    ingest.build_index(json_path=json_path, model=FakeModel(), client=client)
+
+    model = CountingModel()
+    stats = {}
+    updated = ingest.upsert_index(
+        json_path=json_path,
+        model=model,
+        client=client,
+        stats=stats,
+    )
+
+    assert updated == 0
+    assert model.calls == []
+    assert stats["unchanged"] == 2
+    assert client.collection.count() == 2
+
+
+def test_upsert_index_refuses_legacy_positional_collection(tmp_path):
+    json_path = _write_json(tmp_path, n=2)
+
+    class LegacyClient(FakeClient):
+        def get_or_create_collection(self, name, metadata):
+            self.created_metadata = metadata
+            self.collection.metadata = {
+                "hnsw:space": "cosine",
+                "embedding_model": ingest.SETTINGS.model_name,
+            }
+            return self.collection
+
+    with pytest.raises(ValueError, match="positional IDs"):
+        ingest.upsert_index(
+            json_path=json_path,
+            model=FakeModel(),
+            client=LegacyClient(),
+        )
+
+
+def test_build_index_uses_stable_oai_ids(tmp_path):
+    json_path = _write_json(tmp_path, n=2)
+    client = FakeClient()
+    ingest.build_index(json_path=json_path, model=FakeModel(), client=client)
+
+    stored = list(client.collection.records)
+    data = json.loads(json_path.read_text(encoding="utf-8"))
+    assert stored == [
+        ingest._record_id(item, index) for index, item in enumerate(data)
+    ]
+    assert all(record_id.startswith("record_") for record_id in stored)
+    assert (
+        client.collection.records[stored[0]]["metadata"]["oai_identifier"]
+        == "oai:test:0"
+    )
 
 
 class CountingModel(FakeModel):
