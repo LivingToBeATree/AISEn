@@ -1,6 +1,7 @@
 import json
 import sys
 import types
+from contextlib import nullcontext
 from datetime import datetime, timezone
 
 import pytest
@@ -754,6 +755,68 @@ def test_incremental_harvest_does_not_advance_after_bad_record(tmp_path):
 
     assert output.read_text(encoding="utf-8") == original
     assert not (tmp_path / "temp" / "oai_sync_state.json").exists()
+
+
+
+
+
+def test_main_sync_commits_checkpoint_after_chroma_changes(tmp_path, monkeypatch):
+    events = []
+    sync_state = {
+        "endpoint": ingest.SETTINGS.oai_endpoint,
+        "granularity": "YYYY-MM-DD",
+        "last_until": "2026-11-29",
+    }
+
+    monkeypatch.setattr(ingest, "ingest_lock", lambda: nullcontext())
+    monkeypatch.setattr(
+        ingest,
+        "incremental_harvest",
+        lambda **kwargs: (
+            events.append("harvest")
+            or {
+                "state": sync_state,
+                "deleted_identifiers": ["oai:test:deleted"],
+                "records_seen": 1,
+                "records_added": 0,
+                "records_removed": 1,
+                "tombstones": 1,
+                "invalid": 0,
+                "from": "2026-11-27",
+                "until": "2026-11-29",
+            }
+        ),
+    )
+
+    def fake_upsert(**kwargs):
+        events.append("upsert")
+        kwargs["stats"].update({
+            "updated": 0,
+            "reembedded": 0,
+            "metadata_updated": 0,
+            "unchanged": 2,
+            "documents": 2,
+        })
+
+    def fake_delete(identifiers, **kwargs):
+        events.append(("delete", identifiers))
+        return 1
+
+    def fake_save(state, **kwargs):
+        events.append(("checkpoint", state))
+
+    monkeypatch.setattr(ingest, "upsert_index", fake_upsert)
+    monkeypatch.setattr(ingest, "delete_index_records", fake_delete)
+    monkeypatch.setattr(ingest, "save_incremental_sync_state", fake_save)
+    monkeypatch.setattr(ingest, "_write_run_summary", lambda **kwargs: None)
+
+    assert ingest.main(["--sync"]) == 0
+    assert events[0:3] == [
+        "harvest",
+        "upsert",
+        ("delete", ["oai:test:deleted"]),
+    ]
+    assert events[3] == ("checkpoint", sync_state)
 
 
 def test_incremental_sync_state_is_saved_only_on_explicit_commit(tmp_path):
