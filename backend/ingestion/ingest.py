@@ -28,7 +28,7 @@ import os
 import sys
 import time
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable, Iterator, Sequence
 
@@ -434,8 +434,9 @@ def harvest(
         )
 
     if len(items) >= target:
-        # Already at the target: rewriting the output would be the only work,
-        # and appending one more record would break the "stop at target" rule.
+        # The journal may predate OAI identity fields in documents.json. Always
+        # refresh the output from the journal, even when the target is already met.
+        _atomic_write(out, json.dumps(items, ensure_ascii=False, indent=2))
         log.info(
             "harvest complete",
             extra={"extra_data": {
@@ -579,6 +580,321 @@ def harvest(
     if stats is not None:
         stats.update({"scanned": scanned, "skipped": skipped})
     return items
+
+
+# ---- incremental OAI-PMH sync ----------------------------------------------
+OAI_SYNC_OVERLAP = timedelta(days=2)
+OAI_DAY_GRANULARITY = "YYYY-MM-DD"
+OAI_SECOND_GRANULARITY = "YYYY-MM-DDThh:mm:ssZ"
+
+
+def sync_state_path(temp_dir: str | Path | None = None) -> Path:
+    """Where the last fully applied incremental OAI sync is recorded."""
+    return Path(temp_dir or SETTINGS.temp_dir) / "oai_sync_state.json"
+
+
+def _parse_oai_datestamp(value: str, granularity: str) -> datetime:
+    """Parse a datestamp using the granularity advertised by Identify."""
+    if granularity == OAI_DAY_GRANULARITY:
+        parsed = datetime.strptime(value, "%Y-%m-%d")
+    elif granularity == OAI_SECOND_GRANULARITY:
+        parsed = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+    else:
+        raise ValueError(f"Unsupported OAI-PMH granularity: {granularity!r}")
+    return parsed.replace(tzinfo=timezone.utc)
+
+
+def _format_oai_datestamp(value: datetime, granularity: str) -> str:
+    """Format an aware datetime as the endpoint's advertised OAI datestamp."""
+    if value.tzinfo is None:
+        raise ValueError("OAI-PMH datestamps must be timezone-aware.")
+    utc_value = value.astimezone(timezone.utc)
+    if granularity == OAI_DAY_GRANULARITY:
+        return utc_value.strftime("%Y-%m-%d")
+    if granularity == OAI_SECOND_GRANULARITY:
+        return utc_value.replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+    raise ValueError(f"Unsupported OAI-PMH granularity: {granularity!r}")
+
+
+def _incremental_from_datestamp(
+    identify,
+    previous_state: dict | None,
+    endpoint: str,
+) -> tuple[str, str]:
+    """Choose an inclusive from/until range, using Identify's date granularity."""
+    granularity = str(getattr(identify, "granularity", "") or "")
+    earliest = str(getattr(identify, "earliestDatestamp", "") or "")
+    if granularity not in {OAI_DAY_GRANULARITY, OAI_SECOND_GRANULARITY}:
+        raise ValueError(
+            "OAI-PMH Identify returned an unsupported or missing granularity: "
+            f"{granularity!r}"
+        )
+    if not earliest:
+        raise ValueError("OAI-PMH Identify did not provide earliestDatestamp.")
+
+    earliest_at = _parse_oai_datestamp(earliest, granularity)
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    until = _format_oai_datestamp(now, granularity)
+
+    from_at = earliest_at
+    if previous_state:
+        if previous_state.get("endpoint") != endpoint:
+            raise ValueError(
+                "The saved OAI sync state belongs to a different endpoint. "
+                "Review TEMP_DIR/oai_sync_state.json before changing OAI_ENDPOINT."
+            )
+        previous_granularity = previous_state.get("granularity")
+        previous_until = previous_state.get("last_until")
+        if previous_granularity == granularity and previous_until:
+            last_until = _parse_oai_datestamp(previous_until, granularity)
+            from_at = max(earliest_at, last_until - OAI_SYNC_OVERLAP)
+        else:
+            log.warning(
+                "OAI datestamp granularity changed; restarting the date window "
+                "from earliestDatestamp"
+            )
+
+    return _format_oai_datestamp(from_at, granularity), until
+
+
+def incremental_harvest(
+    endpoint: str = SETTINGS.oai_endpoint,
+    output: str | Path = SETTINGS.ingest_json_path,
+    temp_dir: str | Path | None = None,
+    now: datetime | None = None,
+    sickle_client=None,
+    stats: dict | None = None,
+) -> dict:
+    """Harvest changed OAI records and merge them into the existing JSON corpus.
+
+    The JSON file is replaced only after the complete date-filtered OAI stream
+    has been consumed. The sync checkpoint is returned to the caller and must
+    only be saved after Chroma upserts/deletions also succeed.
+    """
+    out = Path(output)
+    try:
+        existing_items = json.loads(out.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        existing_items = []
+    if not isinstance(existing_items, list):
+        raise ValueError(f"{output} must contain a JSON list of harvested records.")
+
+    positions: dict[str, int] = {}
+    for position, item in enumerate(existing_items):
+        identifier = str(item.get("oai_identifier") or "").strip()
+        if not identifier:
+            raise ValueError(
+                "Existing documents.json contains records without OAI identifiers. "
+                "Run a full --all harvest and --index migration before --sync."
+            )
+        if identifier in positions:
+            raise ValueError(
+                f"Existing documents.json contains duplicate OAI identifier {identifier!r}."
+            )
+        positions[identifier] = position
+
+    state_file = sync_state_path(temp_dir)
+    previous_state = _load_harvest_state(state_file)
+    from sickle import Sickle
+    from sickle.oaiexceptions import NoRecordsMatch
+
+    client = sickle_client or Sickle(endpoint)
+    identify = client.Identify()
+    granularity = str(getattr(identify, "granularity", "") or "")
+    earliest = str(getattr(identify, "earliestDatestamp", "") or "")
+    if granularity not in {OAI_DAY_GRANULARITY, OAI_SECOND_GRANULARITY}:
+        raise ValueError(
+            "OAI-PMH Identify returned an unsupported or missing granularity: "
+            f"{granularity!r}"
+        )
+    if not earliest:
+        raise ValueError("OAI-PMH Identify did not provide earliestDatestamp.")
+
+    now_value = now or datetime.now(timezone.utc)
+    if now_value.tzinfo is None:
+        raise ValueError("The incremental harvest clock must be timezone-aware.")
+    now_value = now_value.astimezone(timezone.utc).replace(microsecond=0)
+    until = _format_oai_datestamp(now_value, granularity)
+    earliest_at = _parse_oai_datestamp(earliest, granularity)
+    from_at = earliest_at
+
+    if previous_state:
+        if previous_state.get("endpoint") != endpoint:
+            raise ValueError(
+                "The saved OAI sync state belongs to a different endpoint. "
+                "Review TEMP_DIR/oai_sync_state.json before changing OAI_ENDPOINT."
+            )
+        previous_until = previous_state.get("last_until")
+        if previous_state.get("granularity") == granularity and previous_until:
+            last_until = _parse_oai_datestamp(previous_until, granularity)
+            from_at = max(earliest_at, last_until - OAI_SYNC_OVERLAP)
+        else:
+            log.warning(
+                "OAI datestamp granularity changed; restarting the date window "
+                "from earliestDatestamp"
+            )
+
+    from_stamp = _format_oai_datestamp(from_at, granularity)
+    deleted_policy = str(getattr(identify, "deletedRecord", "") or "unknown")
+    if deleted_policy.lower() == "no":
+        log.warning(
+            "OAI endpoint does not expose deleted-record headers; "
+            "withdrawals cannot be detected through OAI-PMH"
+        )
+
+    changes: dict[str, dict | None] = {}
+    skipped = 0
+    tombstones = 0
+    invalid = 0
+    records = client.ListRecords(
+        **{
+            "metadataPrefix": "oai_dc",
+            "from": from_stamp,
+            "until": until,
+        }
+    )
+
+    try:
+        for record in records:
+            header = getattr(record, "header", None)
+            identifier = str(getattr(header, "identifier", "") or "").strip()
+            if not identifier:
+                raise ValueError(
+                    "OAI-PMH returned a record without an identifier; "
+                    "refusing to advance the sync checkpoint."
+                )
+
+            if bool(getattr(record, "deleted", False)):
+                changes[identifier] = None
+                tombstones += 1
+                continue
+
+            datestamp = str(getattr(header, "datestamp", "") or "")
+            try:
+                metadata = record.metadata
+                if not is_valid_record(metadata):
+                    changes[identifier] = None
+                    invalid += 1
+                    continue
+                changes[identifier] = record_to_item(
+                    metadata,
+                    oai_identifier=identifier,
+                    oai_datestamp=datestamp,
+                )
+            except Exception as error:  # noqa: BLE001 - one malformed record
+                skipped += 1
+                log.warning(
+                    "incremental harvest skipped record",
+                    extra={"extra_data": {
+                        "id": identifier,
+                        "reason": "{}: {}".format(type(error).__name__, error),
+                    }},
+                )
+    except NoRecordsMatch:
+        log.info("incremental harvest found no matching OAI records")
+
+    merged = list(existing_items)
+    added = 0
+    removed_identifiers: set[str] = set()
+    for identifier, item in changes.items():
+        old_position = positions.get(identifier)
+        if item is None:
+            if old_position is not None:
+                removed_identifiers.add(identifier)
+            continue
+        if old_position is None:
+            merged.append(item)
+            added += 1
+        else:
+            merged[old_position] = item
+
+    if removed_identifiers:
+        merged = [
+            item for item in merged
+            if str(item.get("oai_identifier") or "").strip() not in removed_identifiers
+        ]
+
+    _atomic_write(out, json.dumps(merged, ensure_ascii=False, indent=2))
+    next_state = {
+        "endpoint": endpoint,
+        "granularity": granularity,
+        "last_until": until,
+        "deleted_record_policy": deleted_policy,
+        "updated_at": _utc_now(),
+    }
+    result = {
+        "state": next_state,
+        "deleted_identifiers": sorted(removed_identifiers),
+        "records_seen": len(changes),
+        "records_added": added,
+        "records_removed": len(removed_identifiers),
+        "tombstones": tombstones,
+        "invalid": invalid,
+        "skipped": skipped,
+        "from": from_stamp,
+        "until": until,
+        "granularity": granularity,
+        "deleted_record_policy": deleted_policy,
+        "documents": len(merged),
+    }
+    if stats is not None:
+        stats.update(result)
+        stats.pop("state", None)
+        stats.pop("deleted_identifiers", None)
+    log.info(
+        "incremental harvest complete",
+        extra={"extra_data": {
+            key: value for key, value in result.items()
+            if key not in {"state", "deleted_identifiers"}
+        }},
+    )
+    return result
+
+
+def save_incremental_sync_state(
+    state: dict,
+    temp_dir: str | Path | None = None,
+) -> None:
+    """Commit the OAI checkpoint after the JSON and Chroma stores both succeed."""
+    path = sync_state_path(temp_dir)
+    _atomic_write(path, json.dumps(state, ensure_ascii=False, indent=2) + "\\n")
+
+
+def delete_index_records(
+    oai_identifiers: Sequence[str],
+    db_path: str = SETTINGS.db_path,
+    client=None,
+) -> int:
+    """Remove explicitly withdrawn/invalid OAI records from the stable-ID index."""
+    identifiers = sorted({str(value).strip() for value in oai_identifiers if str(value).strip()})
+    if not identifiers:
+        return 0
+
+    client = client or chromadb.PersistentClient(path=db_path)
+    try:
+        collection = client.get_collection(name=SETTINGS.collection_name)
+    except chromadb.errors.NotFoundError:
+        return 0
+    metadata = collection.metadata or {}
+    if metadata.get("id_scheme") != INDEX_ID_SCHEME:
+        raise ValueError(
+            "Chroma collection still uses positional IDs; run --index once "
+            "before deleting records with --sync."
+        )
+    if metadata.get("embedding_model") != SETTINGS.model_name:
+        raise ValueError(
+            "Chroma collection uses a different embedding model; run --index "
+            "before deleting records with --sync."
+        )
+
+    ids = [
+        _record_id({"oai_identifier": identifier}, index)
+        for index, identifier in enumerate(identifiers)
+    ]
+    collection.delete(ids=ids)
+    return len(identifiers)
+
+
 
 
 # ---- index -----------------------------------------------------------------
