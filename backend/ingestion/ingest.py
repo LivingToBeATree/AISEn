@@ -506,8 +506,8 @@ def harvest(
                 continue  # a deleted record carries no metadata: not an error
 
             header = getattr(record, "header", None)
-            identifier = getattr(header, "identifier", "")
-            datestamp = getattr(header, "datestamp", "")
+            identifier = getattr(header, "identifier", "") or ""
+            datestamp = getattr(header, "datestamp", "") or ""
 
             # Both the filter and the mapping read fields that a broken record
             # can leave malformed (a non-list <dc:creator>, a value that is not
