@@ -1524,6 +1524,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="update only changed records in an existing stable-ID Chroma index",
     )
+    parser.add_argument(
+        "--sync",
+        action="store_true",
+        help="harvest OAI changes, update Chroma, then advance the sync checkpoint",
+    )
     parser.add_argument("--all", action="store_true", help="harvest, then index")
     parser.add_argument("--query", metavar="TEXT", help="run a query against the index")
     parser.add_argument(
@@ -1577,8 +1582,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if not (args.harvest or args.index or args.upsert or args.all or args.query):
-        parser.error("choose one of --harvest, --index, --upsert, --all, --query")
+    if not (args.harvest or args.index or args.upsert or args.sync or args.all or args.query):
+        parser.error("choose one of --harvest, --index, --upsert, --sync, --all, --query")
 
     started_at = _utc_now()
     started = time.monotonic()
@@ -1586,7 +1591,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     stage = (
         "harvest"
         if (args.all or args.harvest)
-        else ("index" if args.index else ("upsert" if args.upsert else "query"))
+        else (
+            "index"
+            if args.index
+            else ("upsert" if args.upsert else ("sync" if args.sync else "query"))
+        )
     )
     # What this run inherited, so a history entry for a 500-record run that
     # started at 200 is explainable instead of looking like a shrunk corpus.
@@ -1679,6 +1688,65 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "updated": counts["documents_updated"],
                         "reembedded": counts["documents_reembedded"],
                         "metadata_updated": counts["documents_metadata_updated"],
+                        "unchanged": counts["documents_unchanged"],
+                        "documents": counts["documents"],
+                        "took": _format_duration(elapsed()),
+                    }},
+                )
+            if args.sync:
+                stage = "sync"
+                log.info(
+                    "stage start",
+                    extra={"extra_data": {"stage": "sync", "source": args.json, "db": args.db}},
+                )
+                harvest_stats: dict[str, object] = {}
+                sync_result = incremental_harvest(
+                    endpoint=args.endpoint,
+                    output=args.json,
+                    stats=harvest_stats,
+                )
+
+                upsert_stats: dict[str, object] = {}
+                upsert_index(
+                    json_path=args.json,
+                    db_path=args.db,
+                    embed_chunk_size=args.embed_chunk_size,
+                    stats=upsert_stats,
+                )
+                deleted_from_index = delete_index_records(
+                    sync_result["deleted_identifiers"],
+                    db_path=args.db,
+                )
+
+                # Advance the cursor last: a failure in harvest, upsert, or
+                # deletion leaves the old window in place for a safe retry.
+                save_incremental_sync_state(sync_result["state"])
+
+                counts["records_seen"] = int(sync_result["records_seen"])
+                counts["records_added"] = int(sync_result["records_added"])
+                counts["records_removed"] = int(sync_result["records_removed"])
+                counts["tombstones"] = int(sync_result["tombstones"])
+                counts["invalid"] = int(sync_result["invalid"])
+                counts["documents_updated"] = int(upsert_stats.get("updated") or 0)
+                counts["documents_reembedded"] = int(upsert_stats.get("reembedded") or 0)
+                counts["documents_metadata_updated"] = int(
+                    upsert_stats.get("metadata_updated") or 0
+                )
+                counts["documents_unchanged"] = int(upsert_stats.get("unchanged") or 0)
+                counts["documents_deleted_from_index"] = deleted_from_index
+                counts["documents"] = int(upsert_stats.get("documents") or 0)
+                if "device" in upsert_stats:
+                    counts["device"] = upsert_stats["device"]
+                log.info(
+                    "stage complete",
+                    extra={"extra_data": {
+                        "stage": "sync",
+                        "from": sync_result["from"],
+                        "until": sync_result["until"],
+                        "records_seen": counts["records_seen"],
+                        "added": counts["records_added"],
+                        "removed": counts["records_removed"],
+                        "updated": counts["documents_updated"],
                         "unchanged": counts["documents_unchanged"],
                         "documents": counts["documents"],
                         "took": _format_duration(elapsed()),
