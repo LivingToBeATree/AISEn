@@ -141,5 +141,23 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  # Docker job scheduler. Scheduled job labels will be added once the
+  # incremental ingestion command is ready to run safely on a schedule.
+  ofelia:
+    image: mcuadros/ofelia:0.3.22
+    container_name: aisen-ofelia
+    command: daemon --docker
+    volumes:
+      # Ofelia needs the Docker API to discover jobs and launch run-once containers.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    environment:
+      TZ: ${TZ:-Asia/Jakarta}
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
 volumes:
   model_cache:
