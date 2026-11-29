@@ -194,8 +194,51 @@ of `no` means OAI-PMH cannot report withdrawals; `transient` tombstones are
 not guaranteed to remain available indefinitely. The actual Undip policy and
 granularity are checked at runtime by `--sync`.
 
-Ofelia is included in Compose, but its scheduled job is not configured yet.
-Until that is added and the live sync is verified, run `--sync` manually.
+### Enabling the Ofelia schedule (opt-in)
+
+The scheduled job is configured on the `ofelia` service, but that service is
+hidden behind the Compose profile `scheduled`. A normal `docker compose up`
+does **not** start the scheduler.
+
+After the baseline migration and at least one successful manual `--sync`,
+build the ingestion image once:
+
+```bash
+docker compose -f docker/docker-compose.yml --env-file .env --profile tools build tools
+```
+
+Then explicitly start Ofelia:
+
+```bash
+docker compose -f docker/docker-compose.yml --env-file .env --profile scheduled up -d ofelia
+```
+
+The default schedule is `0 0 2 * * *` — every day at 02:00 WIB. Change
+`OFELIA_SYNC_SCHEDULE` in `.env` to use another schedule; Ofelia 0.3.x expects
+six cron fields, including seconds. The job uses `no-overlap` so a long sync
+does not start a second run in parallel.
+
+Check scheduler output with:
+
+```bash
+docker compose -f docker/docker-compose.yml --env-file .env --profile scheduled logs -f ofelia
+```
+
+Stop automatic runs without removing any ingestion data:
+
+```bash
+docker compose -f docker/docker-compose.yml --env-file .env --profile scheduled stop ofelia
+```
+
+The job-run container reuses the built `aisen-tools:latest` image and mounts
+the same host `data/` directory and model-cache volume. It writes logs to
+container stdout, so inspect the run container logs via Docker when a sync
+starts. The Ofelia service mounts `/var/run/docker.sock`; access to that socket
+grants broad control over the Docker daemon, so keep the scheduler limited to
+trusted operators.
+
+Until the baseline, manual sync, and actual server execution are verified,
+leave the `scheduled` profile stopped.
 
 For a demo, running uvicorn directly is simpler and has fewer moving parts.
 
@@ -235,6 +278,7 @@ need. `.env.example` is the full inventory with the reasoning for each value.
 | `TEMP_DIR` | `data/temp` | Resume state (harvest journal + cursor, index phase + vector cache) and the ingest lock |
 | `WATCH_INTERVAL_SECONDS` | `30` | `watch` service poll interval for `/ready` |
 | `WATCH_TIMEOUT_SECONDS` | `5` | `watch` service request timeout |
+| `OFELIA_SYNC_SCHEDULE` | `0 0 2 * * *` | Daily incremental sync schedule (six cron fields incl. seconds); only used with the opt-in `scheduled` profile |
 | `ALERT_WEBHOOK_URL` | — | Optional webhook the `watch` service POSTs state changes to |
 
 Ingestion flags (`--target`, `--endpoint`, `--json`, `--db`, `--progress-every`,
