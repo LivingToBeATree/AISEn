@@ -10,6 +10,7 @@ Run from `backend/` so the relative paths and the package imports resolve:
     python -m ingestion.ingest --harvest --target 48000   # resumes, tops up
     python -m ingestion.ingest --harvest --fresh          # discards resume state
     python -m ingestion.ingest --index
+    python -m ingestion.ingest --sync
     python -m ingestion.ingest --query "analisis kualitas air sungai"
 
 The API and this script read the same `Settings` object (see `common/config.py`),
@@ -903,6 +904,14 @@ def save_incremental_sync_state(
     path = sync_state_path(temp_dir)
     _atomic_write(path, json.dumps(state, ensure_ascii=False, indent=2) + "\n")
     sync_pending_path(temp_dir).unlink(missing_ok=True)
+
+
+def reset_incremental_sync_state(
+    temp_dir: str | Path | None = None,
+) -> None:
+    """Discard sync watermarks after a successful full harvest and index rebuild."""
+    sync_pending_path(temp_dir).unlink(missing_ok=True)
+    sync_state_path(temp_dir).unlink(missing_ok=True)
 
 
 def delete_index_records(
@@ -1821,7 +1830,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 counts["documents_unchanged"] = int(upsert_stats.get("unchanged") or 0)
                 counts["documents_deleted_from_index"] = deleted_from_index
-                counts["documents"] = int(upsert_stats.get("documents") or 0)
+                counts["documents"] = max(
+                    0,
+                    int(upsert_stats.get("documents") or 0) - deleted_from_index,
+                )
                 if "device" in upsert_stats:
                     counts["device"] = upsert_stats["device"]
                 log.info(
@@ -1839,6 +1851,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "took": _format_duration(elapsed()),
                     }},
                 )
+            if args.all:
+                # A full harvest and index supersede any interrupted incremental
+                # change set. The next --sync starts a fresh, safe overlap scan.
+                reset_incremental_sync_state()
+
             if args.query:
                 stage = "query"
                 results = query_demo(
