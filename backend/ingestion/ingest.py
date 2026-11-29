@@ -809,12 +809,19 @@ def incremental_harvest(
                     "refusing to advance the sync checkpoint."
                 )
 
+            datestamp = str(getattr(header, "datestamp", "") or "")
+            if not datestamp:
+                raise ValueError(
+                    f"OAI-PMH record {identifier!r} has no datestamp; "
+                    "refusing to advance the sync checkpoint."
+                )
+            _parse_oai_datestamp(datestamp, granularity)
+
             if bool(getattr(record, "deleted", False)):
                 changes[identifier] = None
                 tombstones += 1
                 continue
 
-            datestamp = str(getattr(header, "datestamp", "") or "")
             try:
                 metadata = record.metadata
                 if not is_valid_record(metadata):
