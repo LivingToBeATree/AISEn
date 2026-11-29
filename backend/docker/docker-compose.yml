@@ -151,7 +151,9 @@ services:
     profiles: ["scheduled"]
     image: mcuadros/ofelia:0.3.22
     container_name: aisen-ofelia
-    command: daemon --docker
+    # Read only AISEn containers; do not pick up jobs from other Compose projects
+    # sharing this Docker host.
+    command: ["daemon", "--docker", "-f", "label=com.docker.compose.project=aisen"]
     volumes:
       # Ofelia needs the Docker API to discover jobs and launch run-once containers.
       - /var/run/docker.sock:/var/run/docker.sock:ro
