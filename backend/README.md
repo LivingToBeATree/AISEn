@@ -677,8 +677,9 @@ docker compose -f docker/docker-compose.yml --env-file .env --profile tools run 
   [Why the default is 0.60](#why-the-default-is-060).
 - **No authentication or rate limiting.** Anyone who can reach the port can spend
   Gemini quota.
-- **Ofelia scheduling is not configured yet.** The Compose service is
-  present, and `--sync` is available, but no automatic job label is enabled.
+- **Ofelia scheduling is opt-in and not yet runtime-verified.** The Compose
+  service has a daily `--sync` job, but it must be explicitly started with the
+  `scheduled` profile after the baseline and a successful manual sync are verified.
 - **Deletion detection depends on OAI policy.** A repository policy of `no`
   prevents OAI-PMH from reporting deletions; a `transient` policy does not
   guarantee tombstones remain available indefinitely.
