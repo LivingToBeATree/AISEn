@@ -1,6 +1,7 @@
 import json
 import sys
 import types
+from datetime import datetime, timezone
 
 import pytest
 
@@ -441,6 +442,271 @@ def test_harvest_first_page_has_no_cursor_to_resume_from(tmp_path, monkeypatch):
     harvest_into(tmp_path, target=3, records=None)
 
     assert "resumptionToken" not in asked
+
+
+class FakeSyncRecord:
+    def __init__(self, identifier, datestamp, metadata=None, deleted=False):
+        self.header = type(
+            "Header",
+            (),
+            {"identifier": identifier, "datestamp": datestamp},
+        )()
+        self.metadata = metadata
+        self.deleted = deleted
+
+
+class FakeIdentify:
+    def __init__(
+        self,
+        granularity="YYYY-MM-DD",
+        earliest="2020-01-01",
+        deleted_record="persistent",
+    ):
+        self.granularity = granularity
+        self.earliestDatestamp = earliest
+        self.deletedRecord = deleted_record
+
+
+class FakeSyncClient:
+    def __init__(self, records, identify=None):
+        self.records = records
+        self.identify = identify or FakeIdentify()
+        self.request = None
+
+    def Identify(self):
+        return self.identify
+
+    def ListRecords(self, **params):
+        self.request = params
+        return iter(self.records)
+
+
+def _write_existing_documents(path, items):
+    path.write_text(json.dumps(items), encoding="utf-8")
+    return path
+
+
+def test_incremental_harvest_merges_updates_additions_and_tombstones(tmp_path):
+    output = tmp_path / "documents.json"
+    existing = [
+        {
+            "title": "Old title",
+            "creators": ["A"],
+            "description": "old abstract",
+            "url": "http://x/update.pdf",
+            "date": "2024",
+            "oai_identifier": "oai:test:update",
+            "oai_datestamp": "2026-11-20",
+        },
+        {
+            "title": "Withdrawn",
+            "creators": ["B"],
+            "description": "removed abstract",
+            "url": "http://x/delete.pdf",
+            "date": "2024",
+            "oai_identifier": "oai:test:delete",
+            "oai_datestamp": "2026-11-20",
+        },
+    ]
+    _write_existing_documents(output, existing)
+    client = FakeSyncClient([
+        FakeSyncRecord(
+            "oai:test:update",
+            "2026-11-28",
+            make_metadata("Updated title", "updated abstract", creators=["New author"]),
+        ),
+        FakeSyncRecord(
+            "oai:test:new",
+            "2026-11-29",
+            make_metadata("New title", "new abstract"),
+        ),
+        FakeSyncRecord(
+            "oai:test:delete",
+            "2026-11-29",
+            metadata=None,
+            deleted=True,
+        ),
+    ])
+    now = datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc)
+    stats = {}
+
+    result = ingest.incremental_harvest(
+        output=output,
+        temp_dir=tmp_path / "temp",
+        now=now,
+        sickle_client=client,
+        stats=stats,
+    )
+
+    merged = json.loads(output.read_text(encoding="utf-8"))
+    assert [item["oai_identifier"] for item in merged] == [
+        "oai:test:update",
+        "oai:test:new",
+    ]
+    assert merged[0]["title"] == "Updated title"
+    assert merged[0]["creators"] == ["New author"]
+    assert merged[1]["title"] == "New title"
+    assert result["records_seen"] == 3
+    assert result["records_added"] == 1
+    assert result["records_removed"] == 1
+    assert result["tombstones"] == 1
+    assert result["deleted_identifiers"] == ["oai:test:delete"]
+    assert result["from"] == "2020-01-01"
+    assert result["until"] == "2026-11-29"
+    assert client.request == {
+        "metadataPrefix": "oai_dc",
+        "from": "2020-01-01",
+        "until": "2026-11-29",
+    }
+    assert not (tmp_path / "temp" / "oai_sync_state.json").exists()
+    assert stats["records_added"] == 1
+
+
+def test_incremental_harvest_reuses_overlapping_date_window(tmp_path):
+    output = _write_existing_documents(
+        tmp_path / "documents.json",
+        [{
+            "title": "Existing",
+            "creators": [],
+            "description": "abstract",
+            "url": "http://x/existing.pdf",
+            "date": "2024",
+            "oai_identifier": "oai:test:existing",
+            "oai_datestamp": "2026-11-26",
+        }],
+    )
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    (temp / "oai_sync_state.json").write_text(
+        json.dumps({
+            "endpoint": ingest.SETTINGS.oai_endpoint,
+            "granularity": "YYYY-MM-DD",
+            "last_until": "2026-11-27",
+        }),
+        encoding="utf-8",
+    )
+    client = FakeSyncClient([])
+    now = datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc)
+
+    result = ingest.incremental_harvest(
+        output=output,
+        temp_dir=temp,
+        now=now,
+        sickle_client=client,
+    )
+
+    assert result["from"] == "2026-11-25"
+    assert result["until"] == "2026-11-29"
+    assert client.request["from"] == "2026-11-25"
+
+
+def test_incremental_harvest_formats_second_granularity(tmp_path):
+    output = _write_existing_documents(
+        tmp_path / "documents.json",
+        [{
+            "title": "Existing",
+            "creators": [],
+            "description": "abstract",
+            "url": "http://x/existing.pdf",
+            "date": "2024",
+            "oai_identifier": "oai:test:existing",
+            "oai_datestamp": "2026-11-26T00:00:00Z",
+        }],
+    )
+    client = FakeSyncClient(
+        [],
+        identify=FakeIdentify(
+            granularity="YYYY-MM-DDThh:mm:ssZ",
+            earliest="2020-01-01T00:00:00Z",
+        ),
+    )
+    now = datetime(2026, 11, 29, 12, 34, 56, tzinfo=timezone.utc)
+
+    result = ingest.incremental_harvest(
+        output=output,
+        temp_dir=tmp_path / "temp",
+        now=now,
+        sickle_client=client,
+    )
+
+    assert result["from"] == "2020-01-01T00:00:00Z"
+    assert result["until"] == "2026-11-29T12:34:56Z"
+
+
+def test_incremental_harvest_refuses_legacy_documents(tmp_path):
+    output = _write_existing_documents(
+        tmp_path / "documents.json",
+        [{
+            "title": "Legacy",
+            "creators": [],
+            "description": "abstract",
+            "url": "http://x/legacy.pdf",
+            "date": "2024",
+        }],
+    )
+    client = FakeSyncClient([])
+
+    with pytest.raises(ValueError, match="without OAI identifiers"):
+        ingest.incremental_harvest(
+            output=output,
+            temp_dir=tmp_path / "temp",
+            sickle_client=client,
+        )
+
+    assert client.request is None
+
+
+def test_incremental_harvest_does_not_advance_after_bad_record(tmp_path):
+    output = _write_existing_documents(
+        tmp_path / "documents.json",
+        [{
+            "title": "Existing",
+            "creators": [],
+            "description": "abstract",
+            "url": "http://x/existing.pdf",
+            "date": "2024",
+            "oai_identifier": "oai:test:existing",
+        }],
+    )
+    original = output.read_text(encoding="utf-8")
+
+    class BrokenRecord:
+        deleted = False
+
+        def __init__(self):
+            self.header = type(
+                "Header",
+                (),
+                {"identifier": "oai:test:broken", "datestamp": "2026-11-29"},
+            )()
+
+        @property
+        def metadata(self):
+            raise RuntimeError("metadata parser failed")
+
+    with pytest.raises(ValueError, match="Could not process OAI record"):
+        ingest.incremental_harvest(
+            output=output,
+            temp_dir=tmp_path / "temp",
+            sickle_client=FakeSyncClient([BrokenRecord()]),
+        )
+
+    assert output.read_text(encoding="utf-8") == original
+    assert not (tmp_path / "temp" / "oai_sync_state.json").exists()
+
+
+def test_incremental_sync_state_is_saved_only_on_explicit_commit(tmp_path):
+    path = ingest.sync_state_path(tmp_path)
+    assert not path.exists()
+
+    state = {
+        "endpoint": ingest.SETTINGS.oai_endpoint,
+        "granularity": "YYYY-MM-DD",
+        "last_until": "2026-11-29",
+    }
+    ingest.save_incremental_sync_state(state, temp_dir=tmp_path)
+
+    assert json.loads(path.read_text(encoding="utf-8")) == state
 
 
 # ---------- index ----------
