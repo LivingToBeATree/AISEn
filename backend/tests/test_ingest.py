@@ -512,6 +512,8 @@ class FakeClient:
 
             raise chromadb.errors.NotFoundError("no such collection")
         self.deleted = name
+        self.collection.records.clear()
+        self.collection.batches.clear()
 
     def get_or_create_collection(self, name, metadata):
         self.created_metadata = metadata
@@ -615,6 +617,8 @@ class CountingClient(FakeClient):
     def get_or_create_collection(self, name, metadata):
         self.created_metadata = metadata
         collection = self.collection
+        if not collection.records:
+            collection.metadata = dict(metadata)
         client = self
         fail_after = client.fail_after
 
@@ -880,6 +884,28 @@ def test_successful_index_leaves_no_resume_state(tmp_path):
 
 
 
+
+
+
+
+
+def test_build_index_skips_an_identical_stable_corpus(tmp_path):
+    json_path = _write_json(tmp_path, n=2)
+    client = FakeClient()
+    ingest.build_index(json_path=json_path, model=FakeModel(), client=client)
+
+    model = CountingModel()
+    batches_before = len(client.collection.batches)
+    total = ingest.build_index(
+        json_path=json_path,
+        model=model,
+        client=client,
+    )
+
+    assert total == 2
+    assert model.calls == []
+    assert len(client.collection.batches) == batches_before
+    assert client.deleted is None
 
 
 def test_upsert_index_updates_only_changed_and_new_records(tmp_path):
