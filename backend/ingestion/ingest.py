@@ -45,6 +45,7 @@ log = logging.getLogger("aisen.ingest")
 # Stored in document metadata when the repository has no date. It is data, not
 # a message, and it is displayed to users, so it stays Indonesian.
 UNKNOWN_DATE = "Tanggal tidak diketahui"
+INDEX_ID_SCHEME = "oai-sha256-v1"
 
 
 def _utc_now() -> str:
@@ -586,6 +587,47 @@ def index_state_path(temp_dir: str | Path | None = None) -> Path:
     return Path(temp_dir or SETTINGS.temp_dir) / "index_state.json"
 
 
+def _record_id(item: dict, position: int) -> str:
+    """Return a stable Chroma ID, preferring the OAI-PMH identifier.
+
+    URL is a compatibility fallback for older harvest files without OAI
+    headers. Position is used only when neither stable identifier is present.
+    """
+    identifier = str(item.get("oai_identifier") or "").strip()
+    url = str(item.get("url") or "").strip()
+    identity = (
+        f"oai:{identifier}"
+        if identifier
+        else (f"url:{url}" if url else f"legacy-position:{position}")
+    )
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+    return f"record_{digest}"
+
+
+def _index_payload(item: dict) -> tuple[str, dict]:
+    """Build the exact text and Chroma metadata for one harvested record."""
+    document = f"{item['title']}. {item['description']}"
+    metadata = {
+        "title": item["title"],
+        "creators": ", ".join(_as_list(item.get("creators"))),
+        "url": item.get("url", ""),
+        "description": item["description"],
+        "date": _first(item.get("date"), UNKNOWN_DATE),
+        "oai_identifier": str(item.get("oai_identifier") or ""),
+        "oai_datestamp": str(item.get("oai_datestamp") or ""),
+    }
+    fingerprint_input = json.dumps(
+        {"document": document, "metadata": metadata},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    metadata["record_hash"] = hashlib.sha256(
+        fingerprint_input.encode("utf-8")
+    ).hexdigest()
+    return document, metadata
+
+
 def _corpus_fingerprint(documents: Sequence[str]) -> str:
     """Identify the corpus a build was started from by the text it embeds.
 
@@ -662,6 +704,7 @@ def _resumable_stored_ids(
         metadata={
             "hnsw:space": "cosine",
             "embedding_model": SETTINGS.model_name,
+            "id_scheme": INDEX_ID_SCHEME,
             "corpus_hash": fingerprint,
         },
     )
@@ -830,17 +873,16 @@ def build_index(
 
     documents, metadatas, ids = [], [], []
     for idx, item in enumerate(data):
-        documents.append(f"{item['title']}. {item['description']}")
-        metadatas.append(
-            {
-                "title": item["title"],
-                "creators": ", ".join(_as_list(item["creators"])),
-                "url": item["url"],
-                "description": item["description"],
-                "date": _first(item.get("date"), UNKNOWN_DATE),
-            }
+        document, metadata = _index_payload(item)
+        documents.append(document)
+        metadatas.append(metadata)
+        ids.append(_record_id(item, idx))
+
+    if len(set(ids)) != len(ids):
+        raise ValueError(
+            "Harvest contains duplicate stable record identifiers; "
+            "refusing to index ambiguous OAI records."
         )
-        ids.append(f"doc_{idx}")
 
     # Built once, then both hashed and embedded: `documents` is exactly what the
     # vectors are computed from, and the fingerprint only needs that.
@@ -870,6 +912,7 @@ def build_index(
         and not fresh
         and metadata.get("hnsw:space") == "cosine"
         and metadata.get("embedding_model") == model_name
+        and metadata.get("id_scheme") == INDEX_ID_SCHEME
         and metadata.get("corpus_hash") == fingerprint
         and collection.count() == document_count
     ):
@@ -977,6 +1020,7 @@ def build_index(
         metadata={
             "hnsw:space": "cosine",
             "embedding_model": model_name,
+            "id_scheme": INDEX_ID_SCHEME,
             "corpus_hash": fingerprint,
         },
     )
@@ -1018,6 +1062,127 @@ def build_index(
     state_path.unlink(missing_ok=True)
     log.info("index complete", extra={"extra_data": {"documents": total, "metadata": collection.metadata}})
     return total
+
+
+def upsert_index(
+    json_path: str | Path = SETTINGS.ingest_json_path,
+    db_path: str = SETTINGS.db_path,
+    batch_size: int = SETTINGS.insert_batch_size,
+    model=None,
+    client=None,
+    embed_chunk_size: int | None = None,
+    stats: dict | None = None,
+) -> int:
+    """Update only records whose text or searchable metadata has changed.
+
+    This incremental indexing path requires a collection created with the
+    stable-ID scheme; an older positional-ID collection must first go through
+    one full `--index` rebuild.
+    """
+    data = json.loads(Path(json_path).read_text(encoding="utf-8"))
+    if not data:
+        raise ValueError(f"{json_path} is empty: run --harvest first")
+
+    model_name = SETTINGS.model_name
+    client = client or chromadb.PersistentClient(path=db_path)
+    collection = client.get_or_create_collection(
+        name=SETTINGS.collection_name,
+        metadata={
+            "hnsw:space": "cosine",
+            "embedding_model": model_name,
+            "id_scheme": INDEX_ID_SCHEME,
+        },
+    )
+    collection_metadata = collection.metadata or {}
+    if collection_metadata.get("embedding_model") != model_name:
+        raise ValueError(
+            "Chroma collection uses a different embedding model; run --index "
+            "to rebuild it before using --upsert."
+        )
+    if collection_metadata.get("id_scheme") != INDEX_ID_SCHEME:
+        raise ValueError(
+            "Chroma collection still uses positional IDs; run --index once "
+            "to migrate it to stable OAI record IDs before using --upsert."
+        )
+    if collection_metadata.get("hnsw:space") != "cosine":
+        raise ValueError(
+            "Chroma collection is not configured for cosine distance; run --index."
+        )
+
+    prepared: list[tuple[str, str, dict]] = []
+    seen: set[str] = set()
+    for position, item in enumerate(data):
+        document, metadata = _index_payload(item)
+        record_id = _record_id(item, position)
+        if record_id in seen:
+            raise ValueError(
+                "Harvest contains duplicate stable record identifiers; "
+                "refusing to upsert ambiguous OAI records."
+            )
+        seen.add(record_id)
+        prepared.append((record_id, document, metadata))
+
+    changed: list[tuple[str, str, dict]] = []
+    unchanged = 0
+    for start in range(0, len(prepared), batch_size):
+        window = prepared[start : start + batch_size]
+        existing = collection.get(
+            ids=[record_id for record_id, _, _ in window],
+            include=["metadatas"],
+        )
+        stored = dict(zip(existing.get("ids", []), existing.get("metadatas", [])))
+        for record_id, document, metadata in window:
+            previous = stored.get(record_id) or {}
+            if previous.get("record_hash") == metadata["record_hash"]:
+                unchanged += 1
+            else:
+                changed.append((record_id, document, metadata))
+
+    if changed:
+        if model is None:
+            from sentence_transformers import SentenceTransformer
+
+            device = resolve_device(SETTINGS.embed_device)
+            if stats is not None:
+                stats["device"] = device
+            log.info(
+                "embedding device",
+                extra={"extra_data": {
+                    "requested": SETTINGS.embed_device,
+                    "device": device,
+                }},
+            )
+            model = SentenceTransformer(model_name, device=device)
+
+        vectors = _encode_in_chunks(
+            model,
+            [document for _, document, _ in changed],
+            chunk_size=embed_chunk_size,
+        )
+        for start in range(0, len(changed), batch_size):
+            window = changed[start : start + batch_size]
+            collection.upsert(
+                ids=[record_id for record_id, _, _ in window],
+                embeddings=vectors[start : start + len(window)],
+                metadatas=[metadata for _, _, metadata in window],
+                documents=[document for _, document, _ in window],
+            )
+
+    if stats is not None:
+        stats.update({
+            "updated": len(changed),
+            "unchanged": unchanged,
+            "documents": collection.count(),
+        })
+    log.info(
+        "index upsert complete",
+        extra={"extra_data": {
+            "updated": len(changed),
+            "unchanged": unchanged,
+            "documents": collection.count(),
+        }},
+    )
+    return len(changed)
 
 
 def query_demo(
@@ -1069,6 +1234,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--harvest", action="store_true", help="harvest OAI-PMH into JSON")
     parser.add_argument("--index", action="store_true", help="build or resume the Chroma index")
+    parser.add_argument(
+        "--upsert",
+        action="store_true",
+        help="update only changed records in an existing stable-ID Chroma index",
+    )
     parser.add_argument("--all", action="store_true", help="harvest, then index")
     parser.add_argument("--query", metavar="TEXT", help="run a query against the index")
     parser.add_argument(
@@ -1122,13 +1292,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if not (args.harvest or args.index or args.all or args.query):
-        parser.error("choose one of --harvest, --index, --all, --query")
+    if not (args.harvest or args.index or args.upsert or args.all or args.query):
+        parser.error("choose one of --harvest, --index, --upsert, --all, --query")
 
     started_at = _utc_now()
     started = time.monotonic()
     counts: dict[str, object] = {}
-    stage = "harvest" if (args.all or args.harvest) else ("index" if args.index else "query")
+    stage = (
+        "harvest"
+        if (args.all or args.harvest)
+        else ("index" if args.index else ("upsert" if args.upsert else "query"))
+    )
     # What this run inherited, so a history entry for a 500-record run that
     # started at 200 is explainable instead of looking like a shrunk corpus.
     resume_from: dict | None = None
@@ -1188,6 +1362,33 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "stage complete",
                     extra={"extra_data": {
                         "stage": "index",
+                        "documents": counts["documents"],
+                        "took": _format_duration(elapsed()),
+                    }},
+                )
+            if args.upsert:
+                stage = "upsert"
+                log.info(
+                    "stage start",
+                    extra={"extra_data": {"stage": "upsert", "source": args.json, "db": args.db}},
+                )
+                upsert_stats: dict[str, object] = {}
+                counts["documents_updated"] = upsert_index(
+                    json_path=args.json,
+                    db_path=args.db,
+                    embed_chunk_size=args.embed_chunk_size,
+                    stats=upsert_stats,
+                )
+                counts["documents"] = int(upsert_stats.get("documents") or 0)
+                counts["documents_unchanged"] = int(upsert_stats.get("unchanged") or 0)
+                if "device" in upsert_stats:
+                    counts["device"] = upsert_stats["device"]
+                log.info(
+                    "stage complete",
+                    extra={"extra_data": {
+                        "stage": "upsert",
+                        "updated": counts["documents_updated"],
+                        "unchanged": counts["documents_unchanged"],
                         "documents": counts["documents"],
                         "took": _format_duration(elapsed()),
                     }},
