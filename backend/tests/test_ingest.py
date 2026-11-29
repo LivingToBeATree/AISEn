@@ -514,12 +514,16 @@ def test_incremental_harvest_merges_updates_additions_and_tombstones(tmp_path):
         FakeSyncRecord(
             "oai:test:update",
             "2026-11-28",
-            make_metadata("Updated title", "updated abstract", creators=["New author"]),
+            make_metadata(
+                "Updated title",
+                "updated abstract " + "a" * 60,
+                creators=["New author"],
+            ),
         ),
         FakeSyncRecord(
             "oai:test:new",
             "2026-11-29",
-            make_metadata("New title", "new abstract"),
+            make_metadata("New title", "new abstract " + "b" * 60),
         ),
         FakeSyncRecord(
             "oai:test:delete",
