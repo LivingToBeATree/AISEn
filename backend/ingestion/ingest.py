@@ -886,7 +886,10 @@ def build_index(
 
     # Built once, then both hashed and embedded: `documents` is exactly what the
     # vectors are computed from, and the fingerprint only needs that.
-    fingerprint = _corpus_fingerprint(documents)
+    fingerprint = _corpus_fingerprint([
+        f"{record_id}\\x00{metadata['record_hash']}"
+        for record_id, metadata in zip(ids, metadatas)
+    ])
 
     previous = None if fresh else _load_index_state(state_path)
     if fresh:
