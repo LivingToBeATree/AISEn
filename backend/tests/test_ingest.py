@@ -195,6 +195,11 @@ def test_harvest_resumes_from_the_journal_without_refetching(tmp_path):
     items = harvest_into(tmp_path, target=3, records=second)
 
     assert [item["title"] for item in items] == ["A0", "A1", "B0"]
+    assert [item["oai_identifier"] for item in items] == [
+        "oai:0",
+        "oai:1",
+        "oai:2",
+    ]
 
 
 def test_harvest_at_target_does_not_append_one_more(tmp_path):
