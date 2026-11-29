@@ -633,6 +633,67 @@ def test_incremental_harvest_formats_second_granularity(tmp_path):
     assert result["until"] == "2026-11-29T12:34:56Z"
 
 
+def test_incremental_harvest_replays_pending_changes_after_interruption(tmp_path):
+    output = tmp_path / "documents.json"
+    original = [{
+        "title": "Withdrawn",
+        "creators": ["B"],
+        "description": "removed abstract",
+        "url": "http://x/delete.pdf",
+        "date": "2024",
+        "oai_identifier": "oai:test:delete",
+        "oai_datestamp": "2026-11-20",
+    }]
+    _write_existing_documents(output, original)
+    client = FakeSyncClient([
+        FakeSyncRecord(
+            "oai:test:delete",
+            "2026-11-29",
+            metadata=None,
+            deleted=True,
+        ),
+    ])
+    now = datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc)
+    first = ingest.incremental_harvest(
+        output=output,
+        temp_dir=tmp_path / "temp",
+        now=now,
+        sickle_client=client,
+    )
+    pending_path = ingest.sync_pending_path(tmp_path / "temp")
+    assert pending_path.exists()
+    assert first["deleted_identifiers"] == ["oai:test:delete"]
+
+    # Simulate a crash after the pending journal was fsynced but before the
+    # rewritten documents.json reached disk.
+    output.write_text(json.dumps(original), encoding="utf-8")
+
+    class NoNetworkClient:
+        def Identify(self):
+            raise AssertionError("pending sync must replay without calling OAI")
+
+        def ListRecords(self, **params):
+            raise AssertionError("pending sync must replay without calling OAI")
+
+    replayed = ingest.incremental_harvest(
+        output=output,
+        temp_dir=tmp_path / "temp",
+        now=now,
+        sickle_client=NoNetworkClient(),
+    )
+
+    assert replayed["deleted_identifiers"] == ["oai:test:delete"]
+    assert replayed["state"] == first["state"]
+    assert json.loads(output.read_text(encoding="utf-8")) == []
+
+    ingest.save_incremental_sync_state(
+        replayed["state"],
+        temp_dir=tmp_path / "temp",
+    )
+    assert not pending_path.exists()
+    assert ingest.sync_state_path(tmp_path / "temp").exists()
+
+
 def test_incremental_harvest_refuses_legacy_documents(tmp_path):
     output = _write_existing_documents(
         tmp_path / "documents.json",
@@ -697,6 +758,7 @@ def test_incremental_harvest_does_not_advance_after_bad_record(tmp_path):
 
 def test_incremental_sync_state_is_saved_only_on_explicit_commit(tmp_path):
     path = ingest.sync_state_path(tmp_path)
+    pending = ingest.sync_pending_path(tmp_path)
     assert not path.exists()
 
     state = {
@@ -704,9 +766,11 @@ def test_incremental_sync_state_is_saved_only_on_explicit_commit(tmp_path):
         "granularity": "YYYY-MM-DD",
         "last_until": "2026-11-29",
     }
+    pending.write_text(json.dumps({"pending": True}), encoding="utf-8")
     ingest.save_incremental_sync_state(state, temp_dir=tmp_path)
 
     assert json.loads(path.read_text(encoding="utf-8")) == state
+    assert not pending.exists()
 
 
 # ---------- index ----------
