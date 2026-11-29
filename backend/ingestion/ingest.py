@@ -362,6 +362,10 @@ def _read_journal(path: Path) -> tuple[list[dict], set[str]]:
             identifier = entry.pop("_identifier", "")
             if identifier and identifier in seen:
                 continue
+            if identifier:
+                # Older journals kept the OAI identifier only in this private
+                # field; restore it to the public harvest output on resume.
+                entry.setdefault("oai_identifier", identifier)
             seen.add(identifier)
             items.append(entry)
     return items, seen
