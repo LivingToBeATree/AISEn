@@ -742,15 +742,12 @@ def incremental_harvest(
                     oai_identifier=identifier,
                     oai_datestamp=datestamp,
                 )
-            except Exception as error:  # noqa: BLE001 - one malformed record
-                skipped += 1
-                log.warning(
-                    "incremental harvest skipped record",
-                    extra={"extra_data": {
-                        "id": identifier,
-                        "reason": "{}: {}".format(type(error).__name__, error),
-                    }},
-                )
+            except Exception as error:  # noqa: BLE001 - checkpoint must not pass a bad record
+                raise ValueError(
+                    "Could not process OAI record {}: {}: {}".format(
+                        identifier, type(error).__name__, error
+                    )
+                ) from error
     except NoRecordsMatch:
         log.info("incremental harvest found no matching OAI records")
 
