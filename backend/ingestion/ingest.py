@@ -616,47 +616,6 @@ def _format_oai_datestamp(value: datetime, granularity: str) -> str:
     raise ValueError(f"Unsupported OAI-PMH granularity: {granularity!r}")
 
 
-def _incremental_from_datestamp(
-    identify,
-    previous_state: dict | None,
-    endpoint: str,
-) -> tuple[str, str]:
-    """Choose an inclusive from/until range, using Identify's date granularity."""
-    granularity = str(getattr(identify, "granularity", "") or "")
-    earliest = str(getattr(identify, "earliestDatestamp", "") or "")
-    if granularity not in {OAI_DAY_GRANULARITY, OAI_SECOND_GRANULARITY}:
-        raise ValueError(
-            "OAI-PMH Identify returned an unsupported or missing granularity: "
-            f"{granularity!r}"
-        )
-    if not earliest:
-        raise ValueError("OAI-PMH Identify did not provide earliestDatestamp.")
-
-    earliest_at = _parse_oai_datestamp(earliest, granularity)
-    now = datetime.now(timezone.utc).replace(microsecond=0)
-    until = _format_oai_datestamp(now, granularity)
-
-    from_at = earliest_at
-    if previous_state:
-        if previous_state.get("endpoint") != endpoint:
-            raise ValueError(
-                "The saved OAI sync state belongs to a different endpoint. "
-                "Review TEMP_DIR/oai_sync_state.json before changing OAI_ENDPOINT."
-            )
-        previous_granularity = previous_state.get("granularity")
-        previous_until = previous_state.get("last_until")
-        if previous_granularity == granularity and previous_until:
-            last_until = _parse_oai_datestamp(previous_until, granularity)
-            from_at = max(earliest_at, last_until - OAI_SYNC_OVERLAP)
-        else:
-            log.warning(
-                "OAI datestamp granularity changed; restarting the date window "
-                "from earliestDatestamp"
-            )
-
-    return _format_oai_datestamp(from_at, granularity), until
-
-
 def incremental_harvest(
     endpoint: str = SETTINGS.oai_endpoint,
     output: str | Path = SETTINGS.ingest_json_path,
@@ -681,6 +640,8 @@ def incremental_harvest(
 
     positions: dict[str, int] = {}
     for position, item in enumerate(existing_items):
+        if not isinstance(item, dict):
+            raise ValueError(f"Record {position} in {output} is not a JSON object.")
         identifier = str(item.get("oai_identifier") or "").strip()
         if not identifier:
             raise ValueError(
@@ -857,7 +818,7 @@ def save_incremental_sync_state(
 ) -> None:
     """Commit the OAI checkpoint after the JSON and Chroma stores both succeed."""
     path = sync_state_path(temp_dir)
-    _atomic_write(path, json.dumps(state, ensure_ascii=False, indent=2) + "\\n")
+    _atomic_write(path, json.dumps(state, ensure_ascii=False, indent=2) + "\n")
 
 
 def delete_index_records(
@@ -891,8 +852,11 @@ def delete_index_records(
         _record_id({"oai_identifier": identifier}, index)
         for index, identifier in enumerate(identifiers)
     ]
-    collection.delete(ids=ids)
-    return len(identifiers)
+    existing = collection.get(ids=ids, include=[])
+    present_ids = existing.get("ids", [])
+    if present_ids:
+        collection.delete(ids=present_ids)
+    return len(present_ids)
 
 
 
@@ -1390,8 +1354,8 @@ def upsert_index(
     one full `--index` rebuild.
     """
     data = json.loads(Path(json_path).read_text(encoding="utf-8"))
-    if not data:
-        raise ValueError(f"{json_path} is empty: run --harvest first")
+    if not isinstance(data, list):
+        raise ValueError(f"{json_path} must contain a JSON list of records.")
 
     model_name = SETTINGS.model_name
     client = client or chromadb.PersistentClient(path=db_path)
