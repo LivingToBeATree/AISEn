@@ -1206,6 +1206,7 @@ def test_main_sync_commits_checkpoint_after_chroma_changes(tmp_path, monkeypatch
 
 def test_main_sync_uses_real_upsert_index(tmp_path, monkeypatch):
     import dataclasses
+    from pathlib import Path
 
     data_dir = tmp_path / "data"
     data_dir.mkdir()
