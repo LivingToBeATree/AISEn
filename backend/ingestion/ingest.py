@@ -629,6 +629,27 @@ def sync_pending_path(temp_dir: str | Path | None = None) -> Path:
     return Path(temp_dir or SETTINGS.temp_dir) / "oai_sync_pending.json"
 
 
+def _validate_sync_paths(json_path: str | Path, db_path: str | Path) -> None:
+    """Keep one shared sync checkpoint bound to its configured corpus and DB.
+
+    The checkpoint and pending journal live under SETTINGS.temp_dir, so allowing
+    per-run JSON/Chroma overrides would let one corpus advance another corpus's
+    watermark. Refuse those overrides until sync state is scoped per target.
+    """
+    configured_json = Path(SETTINGS.ingest_json_path).expanduser().resolve()
+    requested_json = Path(json_path).expanduser().resolve()
+    configured_db = Path(SETTINGS.db_path).expanduser().resolve()
+    requested_db = Path(db_path).expanduser().resolve()
+
+    if requested_json != configured_json or requested_db != configured_db:
+        raise ValueError(
+            "--sync must use the configured INGEST_JSON_PATH and CHROMA_DB_PATH "
+            "because its checkpoint and pending journal are shared under TEMP_DIR. "
+            "Remove --json/--db overrides or change the environment settings "
+            "before running --sync."
+        )
+
+
 def sync_failure_path() -> Path:
     """Where the most recent blocked OAI sync is exposed to the API watcher."""
     return Path(SETTINGS.ingest_json_path).parent / "oai_sync_failure.json"
@@ -1816,6 +1837,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return time.monotonic() - started
 
     try:
+        if args.sync:
+            _validate_sync_paths(args.json, args.db)
+
         with ingest_lock():
             if args.all or args.harvest:
                 stage = "harvest"
