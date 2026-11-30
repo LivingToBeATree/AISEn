@@ -714,6 +714,47 @@ def test_incremental_harvest_skips_invalid_records_without_deleting_existing(tmp
     assert stats["skipped"] == 2
 
 
+def test_incremental_harvest_handles_no_records_match(tmp_path):
+    from sickle.oaiexceptions import NoRecordsMatch
+
+    original = [{
+        "title": "Existing",
+        "creators": ["A"],
+        "description": "Existing abstract",
+        "url": "http://x/existing.pdf",
+        "date": "2024",
+        "oai_identifier": "oai:test:existing",
+        "oai_datestamp": "2026-11-20",
+    }]
+    output = _write_existing_documents(tmp_path / "documents.json", original)
+
+    class EmptySyncClient(FakeSyncClient):
+        def ListRecords(self, **params):
+            self.request = params
+
+            def empty_stream():
+                raise NoRecordsMatch("No records match the requested date window")
+                yield None
+
+            return empty_stream()
+
+    stats = {}
+    result = ingest.incremental_harvest(
+        output=output,
+        temp_dir=tmp_path / "temp",
+        now=datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc),
+        sickle_client=EmptySyncClient([]),
+        stats=stats,
+    )
+
+    assert json.loads(output.read_text(encoding="utf-8")) == original
+    assert result["records_seen"] == 0
+    assert result["records_added"] == 0
+    assert result["records_removed"] == 0
+    assert result["deleted_identifiers"] == []
+    assert stats["skipped"] == 0
+
+
 def test_incremental_harvest_reuses_overlapping_date_window(tmp_path):
     output = _write_existing_documents(
         tmp_path / "documents.json",
@@ -1161,6 +1202,77 @@ def test_main_sync_commits_checkpoint_after_chroma_changes(tmp_path, monkeypatch
         and record.extra_data.get("stage") == "sync"
     )
     assert sync_complete.extra_data["skipped"] == 3
+
+
+def test_main_sync_uses_real_upsert_index(tmp_path, monkeypatch):
+    import dataclasses
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    json_path = _write_json(data_dir, n=2)
+    db_path = tmp_path / "vector_db"
+    settings = dataclasses.replace(
+        ingest.SETTINGS,
+        ingest_json_path=str(json_path),
+        db_path=str(db_path),
+        temp_dir=str(data_dir / "temp"),
+    )
+    monkeypatch.setattr(ingest, "SETTINGS", settings)
+
+    client = FakeClient()
+    ingest.build_index(
+        json_path=json_path,
+        model=FakeModel(),
+        client=client,
+        temp_dir=settings.temp_dir,
+    )
+
+    sync_state = {
+        "endpoint": settings.oai_endpoint,
+        "granularity": "YYYY-MM-DD",
+        "last_until": "2026-11-29",
+    }
+
+    def fake_incremental_harvest(**kwargs):
+        path = kwargs["output"]
+        items = json.loads(Path(path).read_text(encoding="utf-8"))
+        items[0]["date"] = "2025"
+        Path(path).write_text(json.dumps(items), encoding="utf-8")
+        return {
+            "state": sync_state,
+            "deleted_identifiers": [],
+            "records_seen": 1,
+            "records_added": 0,
+            "records_removed": 0,
+            "tombstones": 0,
+            "invalid": 0,
+            "skipped": 0,
+            "from": "2026-11-27",
+            "until": "2026-11-29",
+            "granularity": "YYYY-MM-DD",
+        }
+
+    monkeypatch.setattr(ingest, "ingest_lock", lambda: nullcontext())
+    monkeypatch.setattr(ingest, "incremental_harvest", fake_incremental_harvest)
+    monkeypatch.setattr(
+        ingest.chromadb, "PersistentClient", lambda path: client
+    )
+    monkeypatch.setattr(ingest, "save_incremental_sync_state", lambda *a, **k: None)
+    monkeypatch.setattr(ingest, "_clear_sync_failure", lambda: None)
+    run_summary = {}
+    monkeypatch.setattr(
+        ingest, "_write_run_summary", lambda **kwargs: run_summary.update(kwargs)
+    )
+
+    assert ingest.main(["--sync"]) == 0
+
+    updated_items = json.loads(json_path.read_text(encoding="utf-8"))
+    updated_id = ingest._record_id(updated_items[0])
+    stored_metadata = client.collection.records[updated_id]["metadata"]
+    assert stored_metadata["date"] == "2025"
+    assert run_summary["counts"]["documents_metadata_updated"] == 1
+    assert run_summary["counts"]["documents_reembedded"] == 0
+    assert client.collection.count() == 2
 
 
 def test_incremental_sync_state_is_saved_only_on_explicit_commit(tmp_path):
@@ -1881,6 +1993,20 @@ def test_delete_index_records_removes_only_existing_oai_ids(tmp_path):
         {"oai_identifier": "oai:test:0"}
     ) not in client.collection.records
 
+
+
+def test_delete_index_records_rejects_a_mismatched_embedding_model():
+    client = FakeClient()
+    client.collection.metadata = {
+        "hnsw:space": "cosine",
+        "id_scheme": ingest.INDEX_ID_SCHEME,
+        "embedding_model": "different-embedding-model",
+    }
+
+    with pytest.raises(ValueError, match="different embedding model"):
+        ingest.delete_index_records(["oai:test:withdrawn"], client=client)
+
+    assert client.collection.count() == 0
 
 
 def test_record_id_requires_a_stable_identity():
