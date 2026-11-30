@@ -236,6 +236,12 @@ The default schedule is `0 0 2 * * *` — every day at 02:00 WIB. Change
 six cron fields, including seconds. The job uses `no-overlap` so a long sync
 does not start a second run in parallel.
 
+**Scheduled ingestion currently runs on the CPU.** The Ofelia job passes
+`EMBED_DEVICE=cpu` explicitly to its one-shot container, so changing
+`EMBED_DEVICE` in `.env` or using the GPU overlay for the `tools` service does
+not change the scheduled job. `CUDA_TAG` only selects the Torch build in the
+image; it does not enable GPU access for the Ofelia-launched container.
+
 Check scheduler output with:
 
 ```bash
