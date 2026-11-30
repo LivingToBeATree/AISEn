@@ -395,7 +395,7 @@ def _write_harvest_journal_snapshot(
         payload = dict(item)
         payload["_identifier"] = identifier
         lines.append(json.dumps(payload, ensure_ascii=False))
-    _atomic_write(journal, "".join(line + "\\n" for line in lines))
+    _atomic_write(journal, "".join(line + "\n" for line in lines))
 
 
 def harvest(
