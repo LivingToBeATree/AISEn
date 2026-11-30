@@ -489,9 +489,9 @@ def ready() -> JSONResponse:
                 f"EMBEDDING_MODEL is '{SETTINGS.model_name}': re-run 'python -m ingestion.ingest --index'"
             )
 
-    # `data/history.json` only ever gains entries for successful runs, so there
-    # is no failure state to report here; it is surfaced at the end of the run
-    # by the CLI instead.
+    # Successful-run history remains separate from blocked OAI sync state:
+    # a malformed source record must alert operators without making a usable
+    # search collection fail readiness.
     last_ingest = _last_ingest()
     oai_sync_failure = _last_oai_sync_failure()
 
