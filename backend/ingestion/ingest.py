@@ -983,8 +983,8 @@ def delete_index_records(
         )
 
     ids = [
-        _record_id({"oai_identifier": identifier}, index)
-        for index, identifier in enumerate(identifiers)
+        _record_id({"oai_identifier": identifier})
+        for identifier in identifiers
     ]
     existing = collection.get(ids=ids, include=[])
     present_ids = existing.get("ids", [])
@@ -1001,19 +1001,23 @@ def index_state_path(temp_dir: str | Path | None = None) -> Path:
     return Path(temp_dir or SETTINGS.temp_dir) / "index_state.json"
 
 
-def _record_id(item: dict, position: int) -> str:
-    """Return a stable Chroma ID, preferring the OAI-PMH identifier.
+def _record_id(item: dict) -> str:
+    """Return a stable Chroma ID from an OAI identifier or document URL.
 
-    URL is a compatibility fallback for older harvest files without OAI
-    headers. Position is used only when neither stable identifier is present.
+    Records without either stable identity are rejected; list position must
+    never determine a persistent index ID.
     """
     identifier = str(item.get("oai_identifier") or "").strip()
     url = str(item.get("url") or "").strip()
-    identity = (
-        f"oai:{identifier}"
-        if identifier
-        else (f"url:{url}" if url else f"legacy-position:{position}")
-    )
+    if identifier:
+        identity = f"oai:{identifier}"
+    elif url:
+        identity = f"url:{url}"
+    else:
+        raise ValueError(
+            "Cannot create a stable record ID: record has no OAI identifier "
+            "or document URL."
+        )
     digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
     return f"record_{digest}"
 
@@ -1283,7 +1287,7 @@ def build_index(
         document, metadata = _index_payload(item)
         documents.append(document)
         metadatas.append(metadata)
-        ids.append(_record_id(item, idx))
+        ids.append(_record_id(item))
 
     if len(set(ids)) != len(ids):
         raise ValueError(
@@ -1521,7 +1525,7 @@ def upsert_index(
     seen: set[str] = set()
     for position, item in enumerate(data):
         document, metadata = _index_payload(item)
-        record_id = _record_id(item, position)
+        record_id = _record_id(item)
         if record_id in seen:
             raise ValueError(
                 "Harvest contains duplicate stable record identifiers; "
