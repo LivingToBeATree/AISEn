@@ -45,6 +45,7 @@ GUIDANCE = [
 log = configure_logging("aisen.search")
 
 HISTORY_PATH = Path(SETTINGS.ingest_json_path).parent / "history.json"
+OAI_SYNC_FAILURE_PATH = Path(SETTINGS.ingest_json_path).parent / "oai_sync_failure.json"
 
 
 def _last_ingest() -> dict | None:
@@ -68,6 +69,31 @@ def _last_ingest() -> dict | None:
         except ValueError:
             continue
     return None
+
+
+def _last_oai_sync_failure() -> dict | None:
+    """The latest blocked OAI record, if a sync is waiting for operator action.
+
+    This sidecar is separate from successful-run history: a blocked sync does
+    not make the search index unready, but it must be visible to the watcher.
+    """
+    try:
+        failure = json.loads(
+            OAI_SYNC_FAILURE_PATH.read_text(encoding="utf-8")
+        )
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as error:
+        return {
+            "status": "unknown",
+            "kind": "oai_record",
+            "error": f"Could not read OAI sync failure marker: {error}",
+        }
+    return failure if isinstance(failure, dict) else {
+        "status": "unknown",
+        "kind": "oai_record",
+        "error": "OAI sync failure marker is not a JSON object",
+    }
 
 
 def _uptime_seconds(target_app: FastAPI) -> float | None:
@@ -431,6 +457,8 @@ def ready() -> JSONResponse:
     Returns 503 with a `problems` list when the collection is missing, empty,
     not cosine, or built with a different model. `last_ingest` is the summary
     the CLI appended to `data/history.json` for the most recent successful run.
+    `oai_sync_failure` separately reports a blocked malformed OAI record; it does
+    not make an otherwise usable search index unready.
     """
     problems: list[str] = []
     documents = 0
@@ -465,6 +493,7 @@ def ready() -> JSONResponse:
     # is no failure state to report here; it is surfaced at the end of the run
     # by the CLI instead.
     last_ingest = _last_ingest()
+    oai_sync_failure = _last_oai_sync_failure()
 
     payload = {
         "status": "ok" if not problems else "not_ready",
@@ -477,6 +506,7 @@ def ready() -> JSONResponse:
             os.getenv("GEMINI_API_KEY") and os.getenv("GEMINI_MODEL")
         ),
         "last_ingest": last_ingest,
+        "oai_sync_failure": oai_sync_failure,
         "problems": problems,
     }
     return JSONResponse(status_code=200 if not problems else 503, content=payload)
