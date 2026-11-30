@@ -1571,12 +1571,41 @@ def test_upsert_index_skips_unchanged_records_without_loading_model(tmp_path):
     assert client.collection.count() == 2
 
 
+def test_upsert_index_requires_an_existing_collection(tmp_path):
+    json_path = _write_json(tmp_path, n=2)
+
+    class MissingCollectionClient(FakeClient):
+        def __init__(self):
+            super().__init__()
+            self.creation_attempted = False
+
+        def get_collection(self, name):
+            raise ingest.chromadb.errors.NotFoundError("missing collection")
+
+        def get_or_create_collection(self, name, metadata):
+            self.creation_attempted = True
+            return super().get_or_create_collection(name, metadata)
+
+    client = MissingCollectionClient()
+    with pytest.raises(
+        ValueError,
+        match="collection does not exist.*run --index",
+    ):
+        ingest.upsert_index(
+            json_path=json_path,
+            model=FakeModel(),
+            client=client,
+        )
+
+    assert not client.creation_attempted
+    assert client.collection.count() == 0
+
+
 def test_upsert_index_refuses_legacy_positional_collection(tmp_path):
     json_path = _write_json(tmp_path, n=2)
 
     class LegacyClient(FakeClient):
-        def get_or_create_collection(self, name, metadata):
-            self.created_metadata = metadata
+        def get_collection(self, name):
             self.collection.metadata = {
                 "hnsw:space": "cosine",
                 "embedding_model": ingest.SETTINGS.model_name,
