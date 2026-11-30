@@ -293,7 +293,7 @@ requires an index previously built with stable OAI record IDs. Unlike the other
 commands, `--sync` refuses per-run `--json` or `--db` overrides: its checkpoint
 and pending journal are shared under `TEMP_DIR` and must stay bound to the
 configured `INGEST_JSON_PATH` and `CHROMA_DB_PATH`. Change those environment
-settings when intentionally changing the sync target. `--fresh` is also the only flag without an environment equivalent:
+settings and use a separate `TEMP_DIR` when intentionally changing the sync target. `--fresh` is also the only flag without an environment equivalent:
 it exists to discard `TEMP_DIR`, so it is a per-run decision, not configuration.
 
 Invalid combinations stop the process at import time with a message naming the
