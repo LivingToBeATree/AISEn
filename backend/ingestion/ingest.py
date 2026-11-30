@@ -373,6 +373,31 @@ def _read_journal(path: Path) -> tuple[list[dict], set[str]]:
     return items, seen
 
 
+def _write_harvest_journal_snapshot(
+    items: Sequence[dict],
+    temp_dir: str | Path | None = None,
+) -> None:
+    """Compact the harvest journal to the corpus after an incremental sync.
+
+    Sync can update and withdraw records independently of the harvest cursor.
+    Keeping the journal in step prevents a later --harvest resume from restoring
+    stale records or undoing those updates.
+    """
+    journal = harvest_paths(temp_dir)["journal"]
+    lines: list[str] = []
+    for position, item in enumerate(items):
+        identifier = str(item.get("oai_identifier") or "").strip()
+        if not identifier:
+            raise ValueError(
+                "Cannot snapshot the harvest journal: record at position "
+                f"{position} has no OAI identifier."
+            )
+        payload = dict(item)
+        payload["_identifier"] = identifier
+        lines.append(json.dumps(payload, ensure_ascii=False))
+    _atomic_write(journal, "".join(line + "\\n" for line in lines))
+
+
 def harvest(
     target: int = SETTINGS.ingest_target,
     endpoint: str = SETTINGS.oai_endpoint,
@@ -389,7 +414,8 @@ def harvest(
     and fsynced, then the cursor of the page just read is stored in
     `data/temp/harvest_state.json`; an interrupted harvest therefore loses at
     most the page in flight and the next run continues from that cursor instead
-    of re-fetching the corpus.
+    of re-fetching the corpus. Incremental sync compacts the journal to its
+    merged corpus so a later harvest cannot restore stale pre-sync records.
 
     A record that cannot be parsed is skipped and logged, not fatal: one bad
     record must not throw away a stage that has already read 40,000 good ones.
@@ -709,6 +735,10 @@ def incremental_harvest(
             for entry in pending.get("changes", [])
         }
         merged, _, _ = _merge_oai_changes(existing_items, pending_changes)
+        # The pending journal makes this operation replayable. Keep the harvest
+        # journal synchronized before replacing documents.json; if either write
+        # is interrupted, the pending changes are applied again on the next run.
+        _write_harvest_journal_snapshot(merged, temp_dir)
         _atomic_write(out, json.dumps(merged, ensure_ascii=False, indent=2))
         result = dict(pending["result"])
         result["state"] = pending["state"]
@@ -874,8 +904,8 @@ def incremental_harvest(
         "documents": len(merged),
     }
 
-    # Persist the exact change set before replacing documents.json. If anything
-    # fails later, the next run replays this journal without re-querying OAI.
+    # Persist the exact change set before replacing either corpus file. If
+    # anything fails later, the next run replays this journal without re-querying OAI.
     pending_payload = {
         "endpoint": endpoint,
         "state": next_state,
@@ -889,6 +919,7 @@ def incremental_harvest(
         pending_file,
         json.dumps(pending_payload, ensure_ascii=False, indent=2) + "\n",
     )
+    _write_harvest_journal_snapshot(merged, temp_dir)
     _atomic_write(out, json.dumps(merged, ensure_ascii=False, indent=2))
 
     result["state"] = next_state

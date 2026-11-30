@@ -533,11 +533,12 @@ def test_incremental_harvest_merges_updates_additions_and_tombstones(tmp_path):
         ),
     ])
     now = datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc)
+    temp_dir = tmp_path / "temp"
     stats = {}
 
     result = ingest.incremental_harvest(
         output=output,
-        temp_dir=tmp_path / "temp",
+        temp_dir=temp_dir,
         now=now,
         sickle_client=client,
         stats=stats,
@@ -563,8 +564,21 @@ def test_incremental_harvest_merges_updates_additions_and_tombstones(tmp_path):
         "from": "2020-01-01",
         "until": "2026-11-29",
     }
-    assert not (tmp_path / "temp" / "oai_sync_state.json").exists()
+    assert not (temp_dir / "oai_sync_state.json").exists()
     assert stats["records_added"] == 1
+
+    # A later --harvest must reconstruct the current synced corpus, not the
+    # pre-sync records from an older append-only journal.
+    journal_items, _ = ingest._read_journal(ingest.harvest_paths(temp_dir)["journal"])
+    assert journal_items == merged
+    harvested = ingest.harvest(
+        target=len(merged),
+        output=output,
+        temp_dir=temp_dir,
+        records=[],
+    )
+    assert harvested == merged
+    assert json.loads(output.read_text(encoding="utf-8")) == merged
 
 
 def test_incremental_harvest_skips_invalid_records_without_deleting_existing(tmp_path):
@@ -736,6 +750,10 @@ def test_incremental_harvest_replays_pending_changes_after_interruption(tmp_path
     assert replayed["deleted_identifiers"] == ["oai:test:delete"]
     assert replayed["state"] == first["state"]
     assert json.loads(output.read_text(encoding="utf-8")) == []
+    journal_items, _ = ingest._read_journal(
+        ingest.harvest_paths(tmp_path / "temp")["journal"]
+    )
+    assert journal_items == []
 
     ingest.save_incremental_sync_state(
         replayed["state"],
