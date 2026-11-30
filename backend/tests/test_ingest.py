@@ -1527,6 +1527,39 @@ def test_delete_index_records_removes_only_existing_oai_ids(tmp_path):
 
 
 
+def test_record_id_requires_a_stable_identity():
+    with pytest.raises(ValueError, match="no OAI identifier or document URL"):
+        ingest._record_id({})
+
+    oai_id = ingest._record_id({"oai_identifier": "oai:test:1"})
+    url_id = ingest._record_id({"url": "https://example.org/paper.pdf"})
+    assert oai_id != url_id
+    assert oai_id == ingest._record_id(
+        {"oai_identifier": "oai:test:1", "url": "https://example.org/other.pdf"}
+    )
+
+
+def test_build_index_rejects_records_without_stable_identity(tmp_path):
+    json_path = tmp_path / "clean.json"
+    json_path.write_text(
+        json.dumps([{
+            "title": "No identity",
+            "creators": [],
+            "description": "abstract",
+            "url": "",
+            "date": "2024",
+        }]),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="no OAI identifier or document URL"):
+        ingest.build_index(
+            json_path=json_path,
+            model=FakeModel(),
+            client=FakeClient(),
+        )
+
+
 def test_build_index_uses_stable_oai_ids(tmp_path):
     json_path = _write_json(tmp_path, n=2)
     client = FakeClient()
