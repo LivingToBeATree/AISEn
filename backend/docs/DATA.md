@@ -185,6 +185,12 @@ one webhook alert for each distinct unresolved failure when
 do not spam the alert. A later fully successful `--sync` removes the marker,
 which produces a recovery notification.
 
+The sync checkpoint and pending change journal are shared under `TEMP_DIR`.
+For that reason, `--sync` requires the configured `INGEST_JSON_PATH` and
+`CHROMA_DB_PATH` and rejects per-run `--json` or `--db` overrides. This prevents
+a different corpus or Chroma database from inheriting the production watermark.
+Other ingestion commands may still use their normal per-run path overrides.
+
 ## Rebuilding from scratch
 
 1. Stop the API server.
