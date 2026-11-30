@@ -357,6 +357,7 @@ the live collection, so this is the endpoint to load before a demo.
 | `uptime_s` | number \| null | Seconds since startup |
 | `llm_configured` | boolean | Whether both Gemini env vars are set (does **not** validate the key or model name) |
 | `last_ingest` | object \| null | The most recent entry of `data/history.json` (append-only JSONL, one line per successful run), or `null` if no run is recorded |
+| `oai_sync_failure` | object \| null | Latest malformed OAI record that blocked `--sync`; informational and does not fail readiness |
 | `problems` | array | Human-readable reasons the service is not ready; empty when `ok` |
 
 ```json
@@ -376,6 +377,7 @@ the live collection, so this is the endpoint to load before a demo.
     "documents_indexed": null,
     "resume_from": { "records": 200, "scanned": 3811 }
   },
+  "oai_sync_failure": null,
   "problems": []
 }
 ```
@@ -387,10 +389,13 @@ The `503` cases, all reported in `problems`:
   function; `skor` is not a similarity and the 0.1–0.9 threshold is meaningless.
 - collection model differs from `EMBEDDING_MODEL` → re-run `python -m ingestion.ingest --index`.
 
-A failed ingest does **not** fail readiness: `data/history.json` only ever gains
-an entry for a successful run (a run that aborted produced no data to point at),
-so `last_ingest` always describes a corpus that exists. Failures are visible in
-the log's final `INGEST FAILED | stage=…, error="…"` line.
+A failed ingest does **not** by itself fail search readiness: `data/history.json`
+only ever gains an entry for a successful run, so `last_ingest` always describes
+a corpus that exists. A malformed OAI record during `--sync` is exposed
+separately in `oai_sync_failure` and logged as
+`OAI SYNC BLOCKED | code=OAI_RECORD_BLOCKED`; the `watch` service can alert on
+that marker without taking a healthy search API out of readiness. A later
+successful sync clears the marker.
 
 `llm_configured: false` does not fail readiness: searches work, summaries never
 appear. Use `/search` to prove the LLM actually responds.

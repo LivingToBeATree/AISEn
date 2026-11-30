@@ -152,6 +152,118 @@ docker compose -f docker/docker-compose.yml --env-file .env --profile tools run 
 is the Docker-only path: no `pip install`, and `--query` uses the same
 `rank_results()` as `POST /search`, so its scores match the API exactly.
 
+
+For the one-time migration from an older positional-ID collection, run a full
+index build once. After that, `--upsert` updates or adds only records present in
+`data/documents.json` whose searchable content or metadata has changed:
+
+```bash
+docker compose -f docker/docker-compose.yml --env-file .env --profile tools run --rm tools --index
+docker compose -f docker/docker-compose.yml --env-file .env --profile tools run --rm tools --upsert
+```
+
+An unchanged record is skipped. A metadata-only change updates Chroma metadata
+without re-embedding the abstract.
+
+### Incremental OAI-PMH sync
+
+Before the first sync, establish a complete baseline with OAI identifiers and a
+stable-ID Chroma collection. For the full repository, make sure
+`INGEST_TARGET` is high enough (the current corpus is about 48,000 records), then
+run the full harvest and index once:
+
+```bash
+docker compose -f docker/docker-compose.yml --env-file .env --profile tools run --rm tools --all --target 48000
+```
+
+After that, run:
+
+```bash
+docker compose -f docker/docker-compose.yml --env-file .env --profile tools run --rm tools --sync
+```
+
+`--sync` reads the OAI-PMH `Identify` response to choose the repository's
+declared datestamp granularity. On the first run after the full baseline, it
+starts from the newest usable `oai_datestamp` in `data/documents.json`, with a
+two-day overlap to cover changes near the end of the baseline harvest (clamped
+to the endpoint's `earliestDatestamp`). If the baseline has no usable
+datestamps, it safely falls back to `earliestDatestamp`. Later runs use the
+saved checkpoint with the same two-day overlap. Sync merges changes into
+`data/documents.json`, upserts changed records, removes returned tombstones
+from Chroma, and only then saves the checkpoint in
+`data/temp/oai_sync_state.json`. A pending change journal in
+`data/temp/oai_sync_pending.json` makes interrupted updates replayable.
+
+Deletion detection depends on the repository's `deletedRecord` policy. A policy
+of `no` means OAI-PMH cannot report withdrawals; `transient` tombstones are
+not guaranteed to remain available indefinitely. The actual Undip policy and
+granularity are checked at runtime by `--sync`.
+
+### Enabling the Ofelia schedule (opt-in)
+
+The scheduled job is configured on the `ofelia` service, but that service is
+hidden behind the Compose profile `scheduled`. A normal `docker compose up`
+does **not** start the scheduler.
+
+After the baseline migration and at least one successful manual `--sync`,
+build the ingestion image:
+
+```bash
+APP_UID=$(id -u) docker compose -f docker/docker-compose.yml --env-file .env --profile tools build tools
+```
+
+The scheduled one-shot container uses the built `aisen-tools:latest` image; it
+mounts `data/`, not the host's `ingestion/` source tree. Rebuild this image after
+changes to ingestion code, the Dockerfile, or installed dependencies, before
+the next scheduled run. Restarting Ofelia alone does not update the image.
+
+The build-time `APP_UID` must match the numeric owner of the host `data/
+directory. The image entrypoint checks write access before the job runs; a
+mismatch prevents the scheduled sync from writing its corpus, Chroma database,
+and checkpoint. On Linux/WSL, the command above uses your current UID, which
+should own `data/`. In PowerShell, set `$env:APP_UID` to the UID that owns the
+mounted directory (the quick-start instructions use `1000`). Keep this value
+the same when rebuilding the tools image.
+
+Then explicitly start Ofelia:
+
+```bash
+docker compose -f docker/docker-compose.yml --env-file .env --profile scheduled up -d ofelia
+```
+
+The default schedule is `0 0 2 * * *` — every day at 02:00 WIB. Change
+`OFELIA_SYNC_SCHEDULE` in `.env` to use another schedule; Ofelia 0.3.x expects
+six cron fields, including seconds. The job uses `no-overlap` so a long sync
+does not start a second run in parallel.
+
+**Scheduled ingestion currently runs on the CPU.** The Ofelia job passes
+`EMBED_DEVICE=cpu` explicitly to its one-shot container, so changing
+`EMBED_DEVICE` in `.env` or using the GPU overlay for the `tools` service does
+not change the scheduled job. `CUDA_TAG` only selects the Torch build in the
+image; it does not enable GPU access for the Ofelia-launched container.
+
+Check scheduler output with:
+
+```bash
+docker compose -f docker/docker-compose.yml --env-file .env --profile scheduled logs -f ofelia
+```
+
+Stop automatic runs without removing any ingestion data:
+
+```bash
+docker compose -f docker/docker-compose.yml --env-file .env --profile scheduled stop ofelia
+```
+
+The job-run container reuses the built `aisen-tools:latest` image and mounts
+the same host `data/` directory and model-cache volume. It writes logs to
+container stdout, so inspect the run container logs via Docker when a sync
+starts. The Ofelia service mounts `/var/run/docker.sock`; access to that socket
+grants broad control over the Docker daemon, so keep the scheduler limited to
+trusted operators.
+
+Until the baseline, manual sync, and actual server execution are verified,
+leave the `scheduled` profile stopped.
+
 For a demo, running uvicorn directly is simpler and has fewer moving parts.
 
 ## Configuration
@@ -190,11 +302,17 @@ need. `.env.example` is the full inventory with the reasoning for each value.
 | `TEMP_DIR` | `data/temp` | Resume state (harvest journal + cursor, index phase + vector cache) and the ingest lock |
 | `WATCH_INTERVAL_SECONDS` | `30` | `watch` service poll interval for `/ready` |
 | `WATCH_TIMEOUT_SECONDS` | `5` | `watch` service request timeout |
-| `ALERT_WEBHOOK_URL` | — | Optional webhook the `watch` service POSTs state changes to |
+| `OFELIA_SYNC_SCHEDULE` | `0 0 2 * * *` | Daily incremental sync schedule (six cron fields incl. seconds); only used with the opt-in `scheduled` profile |
+| `ALERT_WEBHOOK_URL` | — | Optional webhook for API health changes and blocked OAI sync alerts |
 
 Ingestion flags (`--target`, `--endpoint`, `--json`, `--db`, `--progress-every`,
 `--embed-chunk-size`, `--fresh`) still override the corresponding variables for a
-single run. `--fresh` is also the only flag without an environment equivalent:
+single run. The `--upsert` flag selects the incremental index-update path; it
+requires an index previously built with stable OAI record IDs. Unlike the other
+commands, `--sync` refuses per-run `--json` or `--db` overrides: its checkpoint
+and pending journal are shared under `TEMP_DIR` and must stay bound to the
+configured `INGEST_JSON_PATH` and `CHROMA_DB_PATH`. Change those environment
+settings and use a separate `TEMP_DIR` when intentionally changing the sync target. `--fresh` is also the only flag without an environment equivalent:
 it exists to discard `TEMP_DIR`, so it is a per-run decision, not configuration.
 
 Invalid combinations stop the process at import time with a message naming the
@@ -379,8 +497,11 @@ hang:
   `--target` rather than starting over, and `--fresh` is the only way to discard
   that state. A `--fresh` run that drops a non-empty harvest journal logs
   `harvest journal discarded | records=<n>`, so the discarded count is visible.
-  A resume is refused when the corpus or model changed, since the
-  ids are positional.
+  A resume is refused when the corpus fingerprint or model changes. The
+  fingerprint covers the ordered stable record IDs and their content/metadata
+  hashes, so a partial build cannot mix stale rows or metadata with new vectors.
+  Successful `--upsert` runs refresh the full-corpus hash too, so a subsequent
+  `--index` can recognize the updated corpus without re-embedding every record.
 - **Persisted outcome.** Every *successful* run appends one entry to
   `data/history.json` (append-only JSONL, one line per run) with status, stage,
   timings, counts, skipped records, and `resume_from`. `/ready` surfaces the last
@@ -392,9 +513,12 @@ hang:
   included in the JSON body of an unexpected `500`.
 - **Configuration dump.** Startup logs the model, collection, threshold, log
   level, and LLM budget once, so a wrong `.env` is visible without guessing.
-- **`watch` service.** Sits next to `aisen-api`, polls `/ready` every 30 s, and
-  logs only state changes. Set `ALERT_WEBHOOK_URL` to also receive a Discord or
-  generic webhook message when the API goes down or recovers.
+- **`watch` service.** Sits next to `aisen-api` and polls `/ready` every 30 s.
+  It reports API health transitions and separately watches `oai_sync_failure`;
+  a malformed OAI record blocks the sync checkpoint and triggers one webhook
+  alert per distinct unresolved failure. A later successful sync clears the
+  marker and sends a recovery notification. Set `ALERT_WEBHOOK_URL` to receive
+  these alerts through Discord or a compatible webhook.
 - **Bounded logs.** Both services use the `json-file` driver with `max-size: 10m`
   and `max-file: 3`, so logs cannot fill the disk.
 
@@ -587,10 +711,14 @@ docker compose -f docker/docker-compose.yml --env-file .env --profile tools run 
   [Why the default is 0.60](#why-the-default-is-060).
 - **No authentication or rate limiting.** Anyone who can reach the port can spend
   Gemini quota.
-- **No incremental ingestion.** `python -m ingestion.ingest --index` resumes an
-  interrupted build, but cannot change one record: there is no way to update or
-  delete individual documents. A rerun over unchanged embedded text is a no-op
-  that logs `index up to date`.
+- **Ofelia scheduling is opt-in and not yet runtime-verified.** The Compose
+  service has a daily `--sync` job, but it must be explicitly started with the
+  `scheduled` profile after the baseline and a successful manual sync are verified.
+- **Deletion detection depends on OAI policy.** A repository policy of `no`
+  prevents OAI-PMH from reporting deletions; a `transient` policy does not
+  guarantee tombstones remain available indefinitely.
+- **One-time stable-ID migration.** An older positional-ID Chroma collection
+  must be rebuilt with `--index` before `--upsert` or `--sync` can update it.
 - **One process, one worker.** The model is loaded once per process.
 - **No CI, linter, or lockfile.** Dependencies are range-pinned only.
 
