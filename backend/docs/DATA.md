@@ -101,7 +101,7 @@ census values.
 | Collection | `undip_research_search` |
 | Distance | `{"hnsw:space": "cosine"}` |
 | Insert batch | 1,000 (Chroma rejects batches above ~5,461) |
-| Document IDs | `doc_0`, `doc_1`, … |
+| Document IDs | `record_<sha256>` from the OAI identifier (preferred) or document URL |
 
 **`ingestion/ingest.py` takes a single writer lock** and records its progress under
 `data/temp/`, so both stages are resumable:
@@ -121,13 +121,17 @@ next `--all` when nothing changed.
 resumes. When `--fresh` discards a non-empty harvest journal it logs
 `harvest journal discarded | records=<n>` so the number of accepted records
 thrown away is visible; a fresh run with no journal to drop logs nothing. A
-resume is only honoured when the corpus and the model are unchanged —
-the fingerprint is a sha256 over the embedded text (`"{title}. {description}"`,
-NUL-separated, in corpus order), so it changes when a title or an abstract
-changes, and does not when only `creators`, `date` or `url` do — because
-document ids are positional (`doc_<index>`): after a re-harvest the same id can
-name a different abstract, so topping up a partial collection would attach the
-wrong vector to it.
+resume is only honoured when the corpus and the model are unchanged.
+Each Chroma ID is stable for a source record: it is a SHA-256 digest of the OAI
+identifier, falling back to the document URL when the OAI identifier is absent.
+The ordered corpus fingerprint is a SHA-256 over each stable ID and its
+`record_hash`. The `content_hash` covers only the embedded text
+(`"{title}. {description}"`), while `record_hash` covers that text plus the
+record metadata. A title or abstract change therefore requires a new embedding;
+a metadata-only change (for example to `creators`, `date` or `url`) changes
+`record_hash` but not `content_hash`, so `--upsert` can update Chroma metadata
+without re-embedding. A changed corpus fingerprint or model prevents an
+interrupted full-index build from resuming against stale rows or vectors.
 
 Stop the API server before a *full* rebuild so it is not querying a collection
 that is being replaced. A resumed build rewrites nothing, so the server can keep
@@ -145,13 +149,22 @@ title plus the opening of the abstract — not the whole document.
 |---|---|---|---|
 | `title` | `dc:title` | `judul` | Missing → `""` |
 | `creators` | `dc:creator`, joined with `", "` | `penulis` | Always a string, never a list |
-| `url` | first `http` identifier | `url` | May be `""` |
+| `url` | first `http` identifier | `url` | May be `""`; also the fallback stable identity |
 | `description` | `dc:description` | `deskripsi` | Also part of the embedded text |
 | `date` | `dc:date` | `date` | Free text, not parsed as a date |
+| `oai_identifier` | OAI-PMH header | — | Preferred stable source identity |
+| `oai_datestamp` | OAI-PMH header | — | Used to anchor the first `--sync` date window |
+| `content_hash` | SHA-256 of embedded text | — | Determines whether a record needs re-embedding |
+| `record_hash` | SHA-256 of embedded text and metadata | — | Detects content and metadata changes |
 
-The service tolerates missing keys (they become `""`) but not a changed distance
-metric: if the collection was not created with `hnsw:space=cosine`, `skor` is not
-a similarity. `/ready` reports the metric so this is checkable.
+The collection also carries collection-level metadata: `hnsw:space=cosine`,
+`embedding_model`, `id_scheme` (currently `oai-sha256-v1`) and `corpus_hash`.
+These values let ingestion reject an incompatible collection and let the API
+verify that stored vectors match the configured model and metric.
+
+The service tolerates missing display keys (they become `""`) but not a changed
+distance metric: if the collection was not created with `hnsw:space=cosine`,
+`skor` is not a similarity. `/ready` reports the metric so this is checkable.
 
 ## Rebuilding from scratch
 
