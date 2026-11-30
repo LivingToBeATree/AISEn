@@ -1033,6 +1033,29 @@ def test_successful_sync_clears_previous_oai_failure_marker(tmp_path, monkeypatc
 
 
 
+@pytest.mark.parametrize(
+    "extra_args",
+    [
+        ["--query", "example"],
+        ["--index"],
+        ["--harvest"],
+        ["--upsert"],
+        ["--all"],
+    ],
+)
+def test_main_sync_rejects_other_operation_flags(monkeypatch, extra_args):
+    monkeypatch.setattr(
+        ingest,
+        "ingest_lock",
+        lambda: pytest.fail("--sync flag conflicts must be rejected before locking"),
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        ingest.main(["--sync", *extra_args])
+
+    assert exc_info.value.code == 2
+
+
 @pytest.mark.parametrize("override", ["--json", "--db"])
 def test_main_sync_refuses_per_run_corpus_or_database_overrides(
     tmp_path, monkeypatch, override
