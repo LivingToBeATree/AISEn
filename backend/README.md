@@ -284,7 +284,7 @@ need. `.env.example` is the full inventory with the reasoning for each value.
 | `WATCH_INTERVAL_SECONDS` | `30` | `watch` service poll interval for `/ready` |
 | `WATCH_TIMEOUT_SECONDS` | `5` | `watch` service request timeout |
 | `OFELIA_SYNC_SCHEDULE` | `0 0 2 * * *` | Daily incremental sync schedule (six cron fields incl. seconds); only used with the opt-in `scheduled` profile |
-| `ALERT_WEBHOOK_URL` | — | Optional webhook the `watch` service POSTs state changes to |
+| `ALERT_WEBHOOK_URL` | — | Optional webhook for API health changes and blocked OAI sync alerts |
 
 Ingestion flags (`--target`, `--endpoint`, `--json`, `--db`, `--progress-every`,
 `--embed-chunk-size`, `--fresh`) still override the corresponding variables for a
@@ -488,9 +488,12 @@ hang:
   included in the JSON body of an unexpected `500`.
 - **Configuration dump.** Startup logs the model, collection, threshold, log
   level, and LLM budget once, so a wrong `.env` is visible without guessing.
-- **`watch` service.** Sits next to `aisen-api`, polls `/ready` every 30 s, and
-  logs only state changes. Set `ALERT_WEBHOOK_URL` to also receive a Discord or
-  generic webhook message when the API goes down or recovers.
+- **`watch` service.** Sits next to `aisen-api` and polls `/ready` every 30 s.
+  It reports API health transitions and separately watches `oai_sync_failure`;
+  a malformed OAI record blocks the sync checkpoint and triggers one webhook
+  alert per distinct unresolved failure. A later successful sync clears the
+  marker and sends a recovery notification. Set `ALERT_WEBHOOK_URL` to receive
+  these alerts through Discord or a compatible webhook.
 - **Bounded logs.** Both services use the `json-file` driver with `max-size: 10m`
   and `max-file: 3`, so logs cannot fill the disk.
 
