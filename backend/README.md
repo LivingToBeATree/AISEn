@@ -183,10 +183,15 @@ docker compose -f docker/docker-compose.yml --env-file .env --profile tools run 
 ```
 
 `--sync` reads the OAI-PMH `Identify` response to choose the repository's
-declared datestamp granularity, then requests `ListRecords` with an overlapping
-two-day `from` window. It merges changes into `data/documents.json`, upserts
-changed records, removes returned tombstones from Chroma, and only then saves
-the checkpoint in `data/temp/oai_sync_state.json`. A pending change journal in
+declared datestamp granularity. On the first run after the full baseline, it
+starts from the newest usable `oai_datestamp` in `data/documents.json`, with a
+two-day overlap to cover changes near the end of the baseline harvest (clamped
+to the endpoint's `earliestDatestamp`). If the baseline has no usable
+datestamps, it safely falls back to `earliestDatestamp`. Later runs use the
+saved checkpoint with the same two-day overlap. Sync merges changes into
+`data/documents.json`, upserts changed records, removes returned tombstones
+from Chroma, and only then saves the checkpoint in
+`data/temp/oai_sync_state.json`. A pending change journal in
 `data/temp/oai_sync_pending.json` makes interrupted updates replayable.
 
 Deletion detection depends on the repository's `deletedRecord` policy. A policy
