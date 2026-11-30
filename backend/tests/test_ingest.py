@@ -1208,6 +1208,10 @@ class FakeCollection:
     def count(self):
         return len(self.records)
 
+    def modify(self, metadata=None, **kwargs):
+        if metadata is not None:
+            self.metadata = dict(metadata)
+
 
 class FakeClient:
     def __init__(self, missing=False):
@@ -1673,6 +1677,53 @@ def test_upsert_index_updates_only_changed_and_new_records(tmp_path):
 
 
 
+
+
+def test_upsert_index_refreshes_corpus_hash_for_following_full_index(tmp_path):
+    json_path = _write_json(tmp_path, n=2)
+    client = FakeClient()
+    ingest.build_index(json_path=json_path, model=FakeModel(), client=client)
+
+    data = json.loads(json_path.read_text(encoding="utf-8"))
+    data[0]["description"] = "abstrak yang telah diperbarui"
+    data.append({
+        "title": "Judul baru",
+        "creators": ["C"],
+        "description": "abstrak baru",
+        "url": "http://x/new.pdf",
+        "date": "2026",
+        "oai_identifier": "oai:test:new",
+        "oai_datestamp": "2026-11-29",
+    })
+    json_path.write_text(json.dumps(data), encoding="utf-8")
+
+    ingest.upsert_index(
+        json_path=json_path,
+        model=FakeModel(),
+        client=client,
+    )
+
+    expected_fingerprint = ingest._corpus_fingerprint([
+        f"{ingest._record_id(item)}:{ingest._index_payload(item)[1]['record_hash']}"
+        for item in data
+    ])
+    assert client.collection.metadata["corpus_hash"] == expected_fingerprint
+
+    # A subsequent full index sees the completed upsert as the current corpus
+    # and must not delete the collection or re-embed its records.
+    client.deleted = None
+    batches_before = len(client.collection.batches)
+    model = CountingModel()
+    total = ingest.build_index(
+        json_path=json_path,
+        model=model,
+        client=client,
+    )
+
+    assert total == len(data)
+    assert model.calls == []
+    assert client.deleted is None
+    assert len(client.collection.batches) == batches_before
 
 
 def test_upsert_index_updates_metadata_without_reembedding_text(tmp_path):
