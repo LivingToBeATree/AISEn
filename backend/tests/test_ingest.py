@@ -899,7 +899,10 @@ def test_incremental_harvest_does_not_advance_after_bad_record(tmp_path):
         def metadata(self):
             raise RuntimeError("metadata parser failed")
 
-    with pytest.raises(ValueError, match="Could not process OAI record"):
+    with pytest.raises(
+        ingest.OAIRecordError,
+        match="OAI_RECORD_BLOCKED.*could not process record",
+    ):
         ingest.incremental_harvest(
             output=output,
             temp_dir=tmp_path / "temp",
@@ -908,6 +911,123 @@ def test_incremental_harvest_does_not_advance_after_bad_record(tmp_path):
 
     assert output.read_text(encoding="utf-8") == original
     assert not (tmp_path / "temp" / "oai_sync_state.json").exists()
+
+
+def test_incremental_harvest_classifies_missing_header_fields_as_blocked(tmp_path):
+    output = _write_existing_documents(
+        tmp_path / "documents.json",
+        [{
+            "title": "Existing",
+            "creators": [],
+            "description": "abstract",
+            "url": "http://x/existing.pdf",
+            "date": "2024",
+            "oai_identifier": "oai:test:existing",
+        }],
+    )
+    cases = [
+        (FakeSyncRecord("", "2026-11-29", make_metadata("Missing ID", "a" * 60)),
+         "without an identifier"),
+        (FakeSyncRecord("oai:test:no-date", "", make_metadata("Missing date", "a" * 60)),
+         "invalid datestamp"),
+        (FakeSyncRecord("oai:test:bad-date", "not-a-date", make_metadata("Bad date", "a" * 60)),
+         "invalid datestamp"),
+    ]
+
+    for record, message in cases:
+        with pytest.raises(ingest.OAIRecordError, match=message):
+            ingest.incremental_harvest(
+                output=output,
+                temp_dir=tmp_path / "temp",
+                sickle_client=FakeSyncClient([record]),
+            )
+        assert not (tmp_path / "temp" / "oai_sync_state.json").exists()
+
+
+def test_main_persists_greppable_oai_record_failure(tmp_path, monkeypatch, caplog):
+    import dataclasses
+
+    data_dir = tmp_path / "data"
+    monkeypatch.setattr(
+        ingest,
+        "SETTINGS",
+        dataclasses.replace(
+            ingest.SETTINGS,
+            ingest_json_path=str(data_dir / "documents.json"),
+            temp_dir=str(data_dir / "temp"),
+        ),
+    )
+    monkeypatch.setattr(ingest, "ingest_lock", lambda: nullcontext())
+
+    def blocked_sync(**kwargs):
+        raise ingest.OAIRecordError(
+            "OAI_RECORD_BLOCKED: record 'oai:test:broken' has no valid metadata"
+        )
+
+    monkeypatch.setattr(ingest, "incremental_harvest", blocked_sync)
+
+    with caplog.at_level("ERROR"):
+        assert ingest.main(["--sync"]) == 1
+
+    marker = json.loads(
+        (data_dir / "oai_sync_failure.json").read_text(encoding="utf-8")
+    )
+    assert marker["status"] == "blocked"
+    assert marker["kind"] == "oai_record"
+    assert marker["error_type"] == "OAIRecordError"
+    assert "OAI_RECORD_BLOCKED" in marker["error"]
+    blocked_logs = [
+        record for record in caplog.records
+        if record.getMessage() == "OAI SYNC BLOCKED"
+    ]
+    assert len(blocked_logs) == 1
+    assert blocked_logs[0].extra_data["code"] == "OAI_RECORD_BLOCKED"
+
+
+def test_successful_sync_clears_previous_oai_failure_marker(tmp_path, monkeypatch):
+    import dataclasses
+
+    data_dir = tmp_path / "data"
+    temp_dir = data_dir / "temp"
+    temp_dir.mkdir(parents=True)
+    monkeypatch.setattr(
+        ingest,
+        "SETTINGS",
+        dataclasses.replace(
+            ingest.SETTINGS,
+            ingest_json_path=str(data_dir / "documents.json"),
+            temp_dir=str(temp_dir),
+        ),
+    )
+    marker = data_dir / "oai_sync_failure.json"
+    marker.write_text(json.dumps({"status": "blocked"}), encoding="utf-8")
+    monkeypatch.setattr(ingest, "ingest_lock", lambda: nullcontext())
+    monkeypatch.setattr(
+        ingest,
+        "incremental_harvest",
+        lambda **kwargs: {
+            "state": {
+                "endpoint": ingest.SETTINGS.oai_endpoint,
+                "granularity": "YYYY-MM-DD",
+                "last_until": "2026-11-29",
+            },
+            "deleted_identifiers": [],
+            "records_seen": 0,
+            "records_added": 0,
+            "records_removed": 0,
+            "tombstones": 0,
+            "invalid": 0,
+            "from": "2026-11-27",
+            "until": "2026-11-29",
+        },
+    )
+    monkeypatch.setattr(ingest, "upsert_index", lambda **kwargs: 0)
+    monkeypatch.setattr(ingest, "delete_index_records", lambda *args, **kwargs: 0)
+    monkeypatch.setattr(ingest, "save_incremental_sync_state", lambda *args, **kwargs: None)
+    monkeypatch.setattr(ingest, "_write_run_summary", lambda **kwargs: None)
+
+    assert ingest.main(["--sync"]) == 0
+    assert not marker.exists()
 
 
 
