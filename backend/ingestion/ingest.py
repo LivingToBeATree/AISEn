@@ -795,10 +795,46 @@ def incremental_harvest(
                 "OAI datestamp granularity changed; restarting the date window "
                 "from earliestDatestamp"
             )
+    else:
+        # The first sync follows a full baseline harvest. Starting at the
+        # repository's earliest datestamp would re-list the entire corpus, so
+        # anchor the initial window to the newest timestamp already represented
+        # in documents.json and retain the same overlap used by later syncs.
+        baseline_datestamps: list[datetime] = []
+        for item in existing_items:
+            value = str(item.get("oai_datestamp") or "").strip()
+            if not value:
+                continue
+            try:
+                baseline_datestamps.append(
+                    _parse_oai_datestamp(value, granularity)
+                )
+            except ValueError:
+                # A missing or older-format timestamp must not make the initial
+                # sync unsafe. If no usable timestamps remain, use earliest.
+                continue
+
+        if baseline_datestamps:
+            latest_baseline = max(baseline_datestamps)
+            from_at = max(earliest_at, latest_baseline - OAI_SYNC_OVERLAP)
+            log.info(
+                "first OAI sync anchored to baseline datestamps",
+                extra={"extra_data": {
+                    "latest_baseline_datestamp": _format_oai_datestamp(
+                        latest_baseline, granularity
+                    ),
+                    "from": _format_oai_datestamp(from_at, granularity),
+                }},
+            )
+        else:
+            log.warning(
+                "baseline has no usable OAI datestamps; first OAI sync starts "
+                "at earliestDatestamp"
+            )
 
     if from_at > now_value:
         log.warning(
-            "saved OAI checkpoint is ahead of the current clock; "
+            "selected OAI sync start is ahead of the current clock; "
             "restarting from earliestDatestamp"
         )
         from_at = earliest_at
