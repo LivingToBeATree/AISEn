@@ -206,11 +206,24 @@ hidden behind the Compose profile `scheduled`. A normal `docker compose up`
 does **not** start the scheduler.
 
 After the baseline migration and at least one successful manual `--sync`,
-build the ingestion image once:
+build the ingestion image:
 
 ```bash
-docker compose -f docker/docker-compose.yml --env-file .env --profile tools build tools
+APP_UID=$(id -u) docker compose -f docker/docker-compose.yml --env-file .env --profile tools build tools
 ```
+
+The scheduled one-shot container uses the built `aisen-tools:latest` image; it
+mounts `data/`, not the host's `ingestion/` source tree. Rebuild this image after
+changes to ingestion code, the Dockerfile, or installed dependencies, before
+the next scheduled run. Restarting Ofelia alone does not update the image.
+
+The build-time `APP_UID` must match the numeric owner of the host `data/
+directory. The image entrypoint checks write access before the job runs; a
+mismatch prevents the scheduled sync from writing its corpus, Chroma database,
+and checkpoint. On Linux/WSL, the command above uses your current UID, which
+should own `data/`. In PowerShell, set `$env:APP_UID` to the UID that owns the
+mounted directory (the quick-start instructions use `1000`). Keep this value
+the same when rebuilding the tools image.
 
 Then explicitly start Ofelia:
 
