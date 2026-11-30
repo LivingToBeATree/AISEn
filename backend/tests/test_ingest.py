@@ -706,10 +706,12 @@ def test_incremental_harvest_skips_invalid_records_without_deleting_existing(tmp
     assert merged[0]["oai_identifier"] == "oai:test:existing"
     assert merged[0]["description"] == "Previously stored abstract " + "x" * 60
     assert result["invalid"] == 2
+    assert result["skipped"] == 2
     assert result["records_added"] == 0
     assert result["records_removed"] == 0
     assert result["deleted_identifiers"] == []
     assert stats["invalid"] == 2
+    assert stats["skipped"] == 2
 
 
 def test_incremental_harvest_reuses_overlapping_date_window(tmp_path):
@@ -1090,7 +1092,7 @@ def test_main_sync_refuses_per_run_corpus_or_database_overrides(
     assert lock_calls == []
 
 
-def test_main_sync_commits_checkpoint_after_chroma_changes(tmp_path, monkeypatch):
+def test_main_sync_commits_checkpoint_after_chroma_changes(tmp_path, monkeypatch, caplog):
     events = []
     sync_state = {
         "endpoint": ingest.SETTINGS.oai_endpoint,
@@ -1112,6 +1114,7 @@ def test_main_sync_commits_checkpoint_after_chroma_changes(tmp_path, monkeypatch
                 "records_removed": 1,
                 "tombstones": 1,
                 "invalid": 0,
+                "skipped": 3,
                 "from": "2026-11-27",
                 "until": "2026-11-29",
             }
@@ -1138,15 +1141,26 @@ def test_main_sync_commits_checkpoint_after_chroma_changes(tmp_path, monkeypatch
     monkeypatch.setattr(ingest, "upsert_index", fake_upsert)
     monkeypatch.setattr(ingest, "delete_index_records", fake_delete)
     monkeypatch.setattr(ingest, "save_incremental_sync_state", fake_save)
-    monkeypatch.setattr(ingest, "_write_run_summary", lambda **kwargs: None)
+    run_summary = {}
+    monkeypatch.setattr(
+        ingest, "_write_run_summary", lambda **kwargs: run_summary.update(kwargs)
+    )
 
-    assert ingest.main(["--sync"]) == 0
+    with caplog.at_level("INFO"):
+        assert ingest.main(["--sync"]) == 0
     assert events[0:3] == [
         "harvest",
         "upsert",
         ("delete", ["oai:test:deleted"]),
     ]
     assert events[3] == ("checkpoint", sync_state)
+    assert run_summary["counts"]["skipped"] == 3
+    sync_complete = next(
+        record for record in caplog.records
+        if record.getMessage() == "stage complete"
+        and record.extra_data.get("stage") == "sync"
+    )
+    assert sync_complete.extra_data["skipped"] == 3
 
 
 def test_incremental_sync_state_is_saved_only_on_explicit_commit(tmp_path):
