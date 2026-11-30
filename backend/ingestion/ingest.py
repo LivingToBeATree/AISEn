@@ -1829,6 +1829,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not (args.harvest or args.index or args.upsert or args.sync or args.all or args.query):
         parser.error("choose one of --harvest, --index, --upsert, --sync, --all, --query")
 
+    if args.sync and (args.harvest or args.index or args.upsert or args.all or args.query):
+        parser.error("--sync cannot be combined with other operation flags")
+
     started_at = _utc_now()
     started = time.monotonic()
     counts: dict[str, object] = {}
