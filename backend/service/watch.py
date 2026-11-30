@@ -54,7 +54,7 @@ def probe() -> tuple[bool, str, dict | None]:
     """Return API health, detail, and any persisted OAI sync failure."""
     try:
         with urllib.request.urlopen(WATCH_URL, timeout=TIMEOUT) as response:
-            payload = _decode_body(response.read(8192))
+            payload = _decode_body(response.read())
             if response.status == 200:
                 return True, f"status={response.status}", payload.get("oai_sync_failure")
             return (
@@ -63,7 +63,7 @@ def probe() -> tuple[bool, str, dict | None]:
                 payload.get("oai_sync_failure"),
             )
     except urllib.error.HTTPError as error:
-        payload = _decode_body(error.read(8192))
+        payload = _decode_body(error.read())
         return (
             False,
             f"status={error.code} body={payload or 'non-JSON response'}",
