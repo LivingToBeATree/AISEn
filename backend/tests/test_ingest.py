@@ -70,6 +70,25 @@ def test_harvest_fills_default_date(tmp_path):
     assert items[0]["date"] == "Tanggal tidak diketahui"
 
 
+def test_harvest_journal_preserves_oai_datestamp(tmp_path):
+    records = [
+        FakeRecord(
+            make_metadata("Journal paper", "a" * 60),
+            identifier="oai:test:journal",
+            datestamp="2026-11-28",
+        )
+    ]
+
+    items = harvest_into(tmp_path, target=10, records=records)
+    journal_items, _ = ingest._read_journal(
+        ingest.harvest_paths(tmp_path / "temp")["journal"]
+    )
+
+    assert items[0]["oai_datestamp"] == "2026-11-28"
+    assert journal_items[0]["oai_identifier"] == "oai:test:journal"
+    assert journal_items[0]["oai_datestamp"] == "2026-11-28"
+
+
 def test_harvest_stops_at_target(tmp_path):
     records = [FakeRecord(make_metadata(f"J{i}", "a" * 60)) for i in range(10)]
     assert len(harvest_into(tmp_path, target=3, records=records)) == 3
@@ -557,11 +576,11 @@ def test_incremental_harvest_merges_updates_additions_and_tombstones(tmp_path):
     assert result["records_removed"] == 1
     assert result["tombstones"] == 1
     assert result["deleted_identifiers"] == ["oai:test:delete"]
-    assert result["from"] == "2020-01-01"
+    assert result["from"] == "2026-11-18"
     assert result["until"] == "2026-11-29"
     assert client.request == {
         "metadataPrefix": "oai_dc",
-        "from": "2020-01-01",
+        "from": "2026-11-18",
         "until": "2026-11-29",
     }
     assert not (temp_dir / "oai_sync_state.json").exists()
@@ -579,6 +598,72 @@ def test_incremental_harvest_merges_updates_additions_and_tombstones(tmp_path):
     )
     assert harvested == merged
     assert json.loads(output.read_text(encoding="utf-8")) == merged
+
+
+def test_incremental_harvest_initial_window_uses_latest_baseline_datestamp(tmp_path):
+    output = _write_existing_documents(
+        tmp_path / "documents.json",
+        [
+            {
+                "title": "Older",
+                "creators": [],
+                "description": "abstract",
+                "url": "http://x/older.pdf",
+                "date": "2024",
+                "oai_identifier": "oai:test:older",
+                "oai_datestamp": "2026-11-20",
+            },
+            {
+                "title": "Newest",
+                "creators": [],
+                "description": "abstract",
+                "url": "http://x/newest.pdf",
+                "date": "2024",
+                "oai_identifier": "oai:test:newest",
+                "oai_datestamp": "2026-11-27",
+            },
+        ],
+    )
+    client = FakeSyncClient([])
+    now = datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc)
+
+    result = ingest.incremental_harvest(
+        output=output,
+        temp_dir=tmp_path / "temp",
+        now=now,
+        sickle_client=client,
+    )
+
+    # The newest baseline record anchors the first request; the two-day
+    # overlap protects changes close to the end of the full harvest.
+    assert result["from"] == "2026-11-25"
+    assert client.request["from"] == "2026-11-25"
+
+
+def test_incremental_harvest_initial_window_falls_back_without_baseline_datestamps(tmp_path):
+    output = _write_existing_documents(
+        tmp_path / "documents.json",
+        [{
+            "title": "No datestamp",
+            "creators": [],
+            "description": "abstract",
+            "url": "http://x/no-date.pdf",
+            "date": "2024",
+            "oai_identifier": "oai:test:no-date",
+        }],
+    )
+    client = FakeSyncClient([])
+    now = datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc)
+
+    result = ingest.incremental_harvest(
+        output=output,
+        temp_dir=tmp_path / "temp",
+        now=now,
+        sickle_client=client,
+    )
+
+    assert result["from"] == "2020-01-01"
+    assert client.request["from"] == "2020-01-01"
 
 
 def test_incremental_harvest_skips_invalid_records_without_deleting_existing(tmp_path):
@@ -694,7 +779,7 @@ def test_incremental_harvest_formats_second_granularity(tmp_path):
         sickle_client=client,
     )
 
-    assert result["from"] == "2020-01-01T00:00:00Z"
+    assert result["from"] == "2026-11-24T00:00:00Z"
     assert result["until"] == "2026-11-29T12:34:56Z"
 
 
