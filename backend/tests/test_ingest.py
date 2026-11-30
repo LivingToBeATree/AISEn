@@ -1133,6 +1133,49 @@ def test_main_sync_refuses_per_run_corpus_or_database_overrides(
     assert lock_calls == []
 
 
+def test_main_all_resets_incremental_sync_state_after_harvest_and_index(
+    tmp_path, monkeypatch
+):
+    import dataclasses
+
+    data_dir = tmp_path / "data"
+    temp_dir = data_dir / "temp"
+    settings = dataclasses.replace(
+        ingest.SETTINGS,
+        ingest_json_path=str(data_dir / "documents.json"),
+        temp_dir=str(temp_dir),
+    )
+    monkeypatch.setattr(ingest, "SETTINGS", settings)
+    monkeypatch.setattr(ingest, "ingest_lock", lambda: nullcontext())
+
+    state_path = ingest.sync_state_path()
+    pending_path = ingest.sync_pending_path()
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(json.dumps({"last_until": "2026-11-29"}), encoding="utf-8")
+    pending_path.write_text(json.dumps({"changes": []}), encoding="utf-8")
+
+    events = []
+
+    def fake_harvest(**kwargs):
+        events.append("harvest")
+        kwargs["stats"].update({"skipped": 0})
+        return [{"title": "Fresh baseline"}]
+
+    def fake_build_index(**kwargs):
+        events.append("index")
+        return 1
+
+    monkeypatch.setattr(ingest, "harvest", fake_harvest)
+    monkeypatch.setattr(ingest, "build_index", fake_build_index)
+    monkeypatch.setattr(ingest, "_write_run_summary", lambda **kwargs: None)
+
+    assert ingest.main(["--all"]) == 0
+
+    assert events == ["harvest", "index"]
+    assert not state_path.exists()
+    assert not pending_path.exists()
+
+
 def test_main_sync_commits_checkpoint_after_chroma_changes(tmp_path, monkeypatch, caplog):
     events = []
     sync_state = {
