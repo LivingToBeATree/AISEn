@@ -147,6 +147,9 @@ services:
   #   docker compose -f docker/docker-compose.yml --env-file .env --profile scheduled up -d ofelia
   # Ofelia reads job-run labels from its own container and launches a one-shot
   # aisen-tools container. Build that image first with --profile tools build tools.
+  # It mounts data/ only, so rebuild the tools image after ingestion-code or
+  # dependency changes. Its build-time APP_UID must own the host data/ directory,
+  # or docker-entrypoint.sh rejects the scheduled run as not writable.
   ofelia:
     profiles: ["scheduled"]
     image: mcuadros/ofelia:0.3.22
