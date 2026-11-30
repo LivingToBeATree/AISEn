@@ -474,8 +474,9 @@ hang:
   `--target` rather than starting over, and `--fresh` is the only way to discard
   that state. A `--fresh` run that drops a non-empty harvest journal logs
   `harvest journal discarded | records=<n>`, so the discarded count is visible.
-  A resume is refused when the corpus or model changed, since the
-  ids are positional.
+  A resume is refused when the corpus fingerprint or model changes. The
+  fingerprint covers the ordered stable record IDs and their content/metadata
+  hashes, so a partial build cannot mix stale rows or metadata with new vectors.
 - **Persisted outcome.** Every *successful* run appends one entry to
   `data/history.json` (append-only JSONL, one line per run) with status, stage,
   timings, counts, skipped records, and `resume_from`. `/ready` surfaces the last
