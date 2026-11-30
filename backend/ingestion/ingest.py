@@ -949,6 +949,7 @@ def incremental_harvest(
                 metadata = record.metadata
                 if not is_valid_record(metadata):
                     invalid += 1
+                    skipped += 1
                     log.warning(
                         "incremental harvest skipped invalid record",
                         extra={"extra_data": {"identifier": identifier}},
@@ -1978,6 +1979,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 counts["records_removed"] = int(sync_result["records_removed"])
                 counts["tombstones"] = int(sync_result["tombstones"])
                 counts["invalid"] = int(sync_result["invalid"])
+                counts["skipped"] = int(sync_result.get("skipped") or 0)
                 counts["documents_updated"] = int(upsert_stats.get("updated") or 0)
                 counts["documents_reembedded"] = int(upsert_stats.get("reembedded") or 0)
                 counts["documents_metadata_updated"] = int(
@@ -1998,6 +2000,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "from": sync_result["from"],
                         "until": sync_result["until"],
                         "records_seen": counts["records_seen"],
+                        "skipped": counts["skipped"],
                         "added": counts["records_added"],
                         "removed": counts["records_removed"],
                         "updated": counts["documents_updated"],
