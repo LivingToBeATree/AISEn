@@ -1,3 +1,4 @@
+import json
 import time
 
 import numpy as np
@@ -56,6 +57,7 @@ def make_client(distances, summarize=None, metadatas=None, raise_server_exceptio
 def _no_history(monkeypatch, tmp_path):
     """Keep /ready deterministic: never read a real data/history.json."""
     monkeypatch.setattr(app, "HISTORY_PATH", tmp_path / "history.json")
+    monkeypatch.setattr(app, "OAI_SYNC_FAILURE_PATH", tmp_path / "oai_sync_failure.json")
 
 
 # ---------- input validation ----------
@@ -542,6 +544,33 @@ def test_ready_skips_a_torn_final_line(tmp_path, monkeypatch):
 
     assert body["problems"] == []
     assert body["last_ingest"]["records_harvested"] == 500
+
+
+def test_ready_exposes_blocked_oai_sync_without_failing_search_readiness(tmp_path, monkeypatch):
+    marker = tmp_path / "oai_sync_failure.json"
+    failure = {
+        "status": "blocked",
+        "kind": "oai_record",
+        "error_type": "OAIRecordError",
+        "error": "OAI_RECORD_BLOCKED: broken record",
+        "occurred_at": "2026-11-30T00:00:00+00:00",
+    }
+    marker.write_text(json.dumps(failure), encoding="utf-8")
+    monkeypatch.setattr(app, "OAI_SYNC_FAILURE_PATH", marker)
+
+    response = make_client([0.1]).get("/ready")
+
+    assert response.status_code == 200
+    assert response.json()["problems"] == []
+    assert response.json()["oai_sync_failure"] == failure
+
+
+def test_ready_reports_no_oai_sync_failure_when_marker_is_absent(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        app, "OAI_SYNC_FAILURE_PATH", tmp_path / "oai_sync_failure.json"
+    )
+    body = make_client([0.1]).get("/ready").json()
+    assert body["oai_sync_failure"] is None
 
 
 def test_ready_without_history_has_no_last_ingest(tmp_path, monkeypatch):

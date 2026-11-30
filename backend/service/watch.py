@@ -1,18 +1,17 @@
-"""Standalone health watcher for the API.
+"""Standalone health watcher for the API and blocked OAI syncs.
 
-Polls `/ready` and logs a line only when the state changes, so a service that
-stops answering is noticed even when nobody is reading its logs. Designed to run
-as the `watch` Compose service next to `aisen-api`; stdlib only, no dependencies.
+Polls `/ready` and reports state changes. The API may remain ready while an
+OAI sync is blocked on a malformed source record; that separate condition is
+also surfaced by `/ready` and sent to the optional webhook.
 
-    python watch.py
+    python -m service.watch
 
 Environment:
 
 - `WATCH_URL`              default `http://127.0.0.1:8000/ready`
 - `WATCH_INTERVAL_SECONDS` default `30`
 - `WATCH_TIMEOUT_SECONDS`  default `5`
-- `ALERT_WEBHOOK_URL`      optional; POSTs `{"content", "text"}` on every change,
-                           which Discord and most generic webhooks accept
+- `ALERT_WEBHOOK_URL`      optional; POSTs `{"content", "text"}` on changes
 """
 
 from __future__ import annotations
@@ -36,36 +35,42 @@ def _log(message: str) -> None:
     `watch.py` deliberately imports nothing from the package: it is a liveness
     sidecar and must not pull in chromadb or the embedding model to run.
     """
-    # Local, not UTC: `TextFormatter` takes its stamp from
-    # `logging.Formatter.formatTime`, which is `time.localtime`. The two frames
-    # only matched before because a container runs on UTC; on a machine with a
-    # real TZ they would have disagreed by hours.
     now = datetime.now()
     stamp = now.strftime("%d-%m-%Y|%H:%M:%S") + ".{:03d}".format(
         now.microsecond // 1000
     )
-    # Same frame as `common.log.TextFormatter`: one space between cells, nothing
-    # inside a bracket, `: ` before the message. A literal because this module is
-    # stdlib-only by design; keep it in step.
-    print(
-        f"[{stamp}] [INFO] [watch]: {message}",
-        flush=True,
-    )
+    print(f"[{stamp}] [INFO] [watch]: {message}", flush=True)
 
 
-def probe() -> tuple[bool, str]:
-    """Return (healthy, detail). Never raises: an unreachable API is unhealthy."""
+def _decode_body(raw: bytes) -> dict:
+    try:
+        payload = json.loads(raw.decode("utf-8", "replace"))
+    except (UnicodeDecodeError, ValueError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def probe() -> tuple[bool, str, dict | None]:
+    """Return API health, detail, and any persisted OAI sync failure."""
     try:
         with urllib.request.urlopen(WATCH_URL, timeout=TIMEOUT) as response:
-            body = response.read(2000).decode("utf-8", "replace")
+            payload = _decode_body(response.read())
             if response.status == 200:
-                return True, f"status={response.status}"
-            return False, f"status={response.status} body={body}"
+                return True, f"status={response.status}", payload.get("oai_sync_failure")
+            return (
+                False,
+                f"status={response.status}",
+                payload.get("oai_sync_failure"),
+            )
     except urllib.error.HTTPError as error:
-        body = error.read(2000).decode("utf-8", "replace")
-        return False, f"status={error.code} body={body}"
-    except Exception as error:  # noqa: BLE001 - unreachable/timeout/JSON all mean unhealthy
-        return False, f"error={type(error).__name__}: {error}"
+        payload = _decode_body(error.read())
+        return (
+            False,
+            f"status={error.code} body={payload or 'non-JSON response'}",
+            payload.get("oai_sync_failure"),
+        )
+    except Exception as error:  # noqa: BLE001 - unreachable/timeout all mean unhealthy
+        return False, f"error={type(error).__name__}: {error}", None
 
 
 def notify(message: str) -> None:
@@ -84,30 +89,73 @@ def notify(message: str) -> None:
         _log(f"webhook failed     error={type(error).__name__}: {error}")
 
 
+def _failure_signature(failure: dict | None) -> str | None:
+    """Ignore timestamp-only rewrites so one unresolved record alerts once."""
+    if not failure:
+        return None
+    stable_fields = {
+        "kind": failure.get("kind"),
+        "error_type": failure.get("error_type"),
+        "error": failure.get("error"),
+        "status": failure.get("status"),
+    }
+    return json.dumps(stable_fields, sort_keys=True, ensure_ascii=False)
+
+
+def _observe_sync_failure(
+    failure: dict | None,
+    previous_signature: str | None,
+) -> str | None:
+    """Alert when a blocked OAI record appears/changes, and when it clears."""
+    signature = _failure_signature(failure)
+    if signature == previous_signature:
+        return previous_signature
+
+    if signature is not None:
+        error = str(failure.get("error") or failure.get("status") or "unknown")
+        message = (
+            "AISEn OAI sync is BLOCKED by a malformed source record. "
+            f"Fix the OAI record/source and rerun --sync: {error}"
+        )
+        _log(f"OAI SYNC BLOCKED  {error}")
+        notify(message)
+    elif previous_signature is not None:
+        message = "AISEn OAI sync blockage has cleared after a successful sync."
+        _log("OAI sync blockage cleared")
+        notify(message)
+
+    return signature
+
+
 def main() -> int:
     _log(f"watching           url={WATCH_URL} interval={INTERVAL:g}s")
 
-    healthy, detail = probe()
-    previous = healthy
+    healthy, detail, sync_failure = probe()
+    previous_health = healthy
     _log(f"initial state      health={'healthy' if healthy else 'UNHEALTHY'} {detail}")
+    previous_failure = _observe_sync_failure(sync_failure, None)
 
     while True:
         time.sleep(INTERVAL)
-        healthy, detail = probe()
-        if healthy == previous:
-            continue
+        healthy, detail, sync_failure = probe()
 
-        if healthy:
-            message = f"AISEn API is healthy again ({WATCH_URL})"
-        else:
-            message = f"AISEn API is UNHEALTHY ({WATCH_URL}): {detail}"
+        if healthy != previous_health:
+            if healthy:
+                message = f"AISEn API is healthy again ({WATCH_URL})"
+            else:
+                message = f"AISEn API is UNHEALTHY ({WATCH_URL}): {detail}"
 
-        _log(
-            f"state change       from={'healthy' if previous else 'UNHEALTHY'} "
-            f"to={'healthy' if healthy else 'UNHEALTHY'} {detail}"
+            _log(
+                f"state change       from={'healthy' if previous_health else 'UNHEALTHY'} "
+                f"to={'healthy' if healthy else 'UNHEALTHY'} {detail}"
+            )
+            notify(message)
+            previous_health = healthy
+
+        previous_failure = _observe_sync_failure(
+            sync_failure,
+            previous_failure,
         )
-        notify(message)
-        previous = healthy
 
 
 if __name__ == "__main__":
