@@ -1625,6 +1625,11 @@ def upsert_index(
         seen.add(record_id)
         prepared.append((record_id, document, metadata))
 
+    corpus_fingerprint = _corpus_fingerprint([
+        f"{record_id}:{metadata['record_hash']}"
+        for record_id, _, metadata in prepared
+    ])
+
     changed: list[tuple[str, str, dict]] = []
     metadata_only: list[tuple[str, dict]] = []
     unchanged = 0
@@ -1680,6 +1685,13 @@ def upsert_index(
                 metadatas=[metadata for _, _, metadata in window],
                 documents=[document for _, document, _ in window],
             )
+
+    # Keep the full-index fast path accurate after an incremental update.
+    # This is written only after every metadata/vector operation has succeeded.
+    collection.modify(metadata={
+        **collection_metadata,
+        "corpus_hash": corpus_fingerprint,
+    })
 
     if stats is not None:
         stats.update({
