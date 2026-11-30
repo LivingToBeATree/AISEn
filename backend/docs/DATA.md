@@ -115,7 +115,10 @@ A finished collection records the `corpus_hash` and `embedding_model` it was
 built from in its own metadata. When a rerun's corpus hash, row count and
 model all match, it logs `index up to date` and returns without loading the
 model or touching the collection, so a completed build is not rebuilt on the
-next `--all` when nothing changed.
+next `--all` when nothing changed. After a successful `--upsert`, ingestion
+refreshes the collection's full-corpus hash; a following `--index` over that
+same corpus can therefore use this fast path instead of re-embedding every
+record.
 
 `--fresh` is the only thing that throws that state away; without it a rerun
 resumes. When `--fresh` discards a non-empty harvest journal it logs
