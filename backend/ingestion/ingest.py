@@ -68,6 +68,10 @@ class IngestLocked(RuntimeError):
     """Another ingest already holds the single-writer lock."""
 
 
+class OAIRecordError(ValueError):
+    """An OAI-PMH record is malformed, so the sync checkpoint must not advance."""
+
+
 @contextmanager
 def ingest_lock(path: Path | None = None) -> Iterator[None]:
     """Refuse to run two ingests against the same directory.
@@ -625,6 +629,29 @@ def sync_pending_path(temp_dir: str | Path | None = None) -> Path:
     return Path(temp_dir or SETTINGS.temp_dir) / "oai_sync_pending.json"
 
 
+def sync_failure_path() -> Path:
+    """Where the most recent blocked OAI sync is exposed to the API watcher."""
+    return Path(SETTINGS.ingest_json_path).parent / "oai_sync_failure.json"
+
+
+def _write_sync_failure(error: OAIRecordError) -> None:
+    """Persist a blocked-record marker without pretending the corpus advanced."""
+    payload = {
+        "status": "blocked",
+        "kind": "oai_record",
+        "error_type": type(error).__name__,
+        "error": str(error),
+        "occurred_at": _utc_now(),
+    }
+    path = sync_failure_path()
+    _atomic_write(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+
+
+def _clear_sync_failure() -> None:
+    """Clear the previous alert only after a complete sync commits successfully."""
+    sync_failure_path().unlink(missing_ok=True)
+
+
 def _merge_oai_changes(
     existing_items: list[dict],
     changes: dict[str, dict | None],
@@ -867,21 +894,30 @@ def incremental_harvest(
     try:
         for record in records:
             records_seen += 1
-            header = getattr(record, "header", None)
-            identifier = str(getattr(header, "identifier", "") or "").strip()
+            try:
+                header = getattr(record, "header", None)
+                identifier = str(getattr(header, "identifier", "") or "").strip()
+            except Exception as error:  # noqa: BLE001 - header must be trustworthy
+                raise OAIRecordError(
+                    "OAI_RECORD_BLOCKED: could not read the OAI record header: "
+                    f"{type(error).__name__}: {error}"
+                ) from error
             if not identifier:
-                raise ValueError(
-                    "OAI-PMH returned a record without an identifier; "
-                    "refusing to advance the sync checkpoint."
+                raise OAIRecordError(
+                    "OAI_RECORD_BLOCKED: OAI-PMH returned a record without an "
+                    "identifier; refusing to advance the sync checkpoint."
                 )
 
-            datestamp = str(getattr(header, "datestamp", "") or "")
-            if not datestamp:
-                raise ValueError(
-                    f"OAI-PMH record {identifier!r} has no datestamp; "
-                    "refusing to advance the sync checkpoint."
-                )
-            _parse_oai_datestamp(datestamp, granularity)
+            try:
+                datestamp = str(getattr(header, "datestamp", "") or "")
+                if not datestamp:
+                    raise ValueError("missing datestamp")
+                _parse_oai_datestamp(datestamp, granularity)
+            except Exception as error:  # noqa: BLE001 - do not checkpoint past bad dates
+                raise OAIRecordError(
+                    f"OAI_RECORD_BLOCKED: record {identifier!r} has an invalid "
+                    f"datestamp: {type(error).__name__}: {error}"
+                ) from error
 
             if bool(getattr(record, "deleted", False)):
                 changes[identifier] = None
@@ -906,8 +942,8 @@ def incremental_harvest(
                 if old_position is None or existing_items[old_position] != item:
                     changes[identifier] = item
             except Exception as error:  # noqa: BLE001 - checkpoint must not pass a bad record
-                raise ValueError(
-                    "Could not process OAI record {}: {}: {}".format(
+                raise OAIRecordError(
+                    "OAI_RECORD_BLOCKED: could not process record {}: {}: {}".format(
                         identifier, type(error).__name__, error
                     )
                 ) from error
@@ -1896,6 +1932,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 # Advance the cursor last: a failure in harvest, upsert, or
                 # deletion leaves the old window in place for a safe retry.
                 save_incremental_sync_state(sync_result["state"])
+                _clear_sync_failure()
 
                 counts["records_seen"] = int(sync_result["records_seen"])
                 counts["records_added"] = int(sync_result["records_added"])
@@ -1951,6 +1988,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         log.error("INGEST REFUSED", extra={"extra_data": {"reason": error}})
         return 2
     except Exception as error:  # noqa: BLE001 - the last line must state the cause
+        if isinstance(error, OAIRecordError):
+            log.error(
+                "OAI SYNC BLOCKED",
+                extra={"extra_data": {
+                    "code": "OAI_RECORD_BLOCKED",
+                    "error": str(error),
+                }},
+            )
+            try:
+                _write_sync_failure(error)
+            except OSError as marker_error:
+                log.error(
+                    "OAI SYNC FAILURE MARKER WRITE FAILED",
+                    extra={"extra_data": {"error": marker_error}},
+                )
         log.error(
             "INGEST FAILED",
             extra={"extra_data": {
