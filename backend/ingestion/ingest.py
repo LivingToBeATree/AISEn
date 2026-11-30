@@ -1533,14 +1533,12 @@ def upsert_index(
 
     model_name = SETTINGS.model_name
     client = client or chromadb.PersistentClient(path=db_path)
-    collection = client.get_or_create_collection(
-        name=SETTINGS.collection_name,
-        metadata={
-            "hnsw:space": "cosine",
-            "embedding_model": model_name,
-            "id_scheme": INDEX_ID_SCHEME,
-        },
-    )
+    collection = _existing_collection(client)
+    if collection is None:
+        raise ValueError(
+            "Chroma collection does not exist; run --index to build the "
+            "stable-ID collection before using --upsert or --sync."
+        )
     collection_metadata = collection.metadata or {}
     if collection_metadata.get("embedding_model") != model_name:
         raise ValueError(
