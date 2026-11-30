@@ -189,7 +189,7 @@ The sync checkpoint and pending change journal are shared under `TEMP_DIR`.
 For that reason, `--sync` requires the configured `INGEST_JSON_PATH` and
 `CHROMA_DB_PATH` and rejects per-run `--json` or `--db` overrides. This prevents
 a different corpus or Chroma database from inheriting the production watermark.
-Other ingestion commands may still use their normal per-run path overrides.
+Other ingestion commands may still use their normal per-run path overrides. When intentionally configuring another sync target, also give it a separate `TEMP_DIR` so its checkpoint and pending journal cannot collide with this one.
 
 ## Rebuilding from scratch
 
