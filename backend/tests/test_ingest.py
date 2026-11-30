@@ -1172,8 +1172,8 @@ def test_index_resume_skips_rows_already_stored(tmp_path):
     assert total == 4
     stored = [i for batch in first.collection.batches for i in batch["ids"]]
     expected = [
-        ingest._record_id(item, index)
-        for index, item in enumerate(json.loads(json_path.read_text(encoding="utf-8")))
+        ingest._record_id(item)
+        for item in json.loads(json_path.read_text(encoding="utf-8"))
     ]
     assert stored == expected
     # Only the two missing rows were added, and (because the first run had
@@ -1522,7 +1522,7 @@ def test_delete_index_records_removes_only_existing_oai_ids(tmp_path):
     assert removed == 1
     assert client.collection.count() == 1
     assert ingest._record_id(
-        {"oai_identifier": "oai:test:0"}, 0
+        {"oai_identifier": "oai:test:0"}
     ) not in client.collection.records
 
 
@@ -1568,7 +1568,7 @@ def test_build_index_uses_stable_oai_ids(tmp_path):
     stored = list(client.collection.records)
     data = json.loads(json_path.read_text(encoding="utf-8"))
     assert stored == [
-        ingest._record_id(item, index) for index, item in enumerate(data)
+        ingest._record_id(item) for item in data
     ]
     assert all(record_id.startswith("record_") for record_id in stored)
     assert (
