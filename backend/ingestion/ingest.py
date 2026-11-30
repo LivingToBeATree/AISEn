@@ -825,8 +825,11 @@ def incremental_harvest(
             try:
                 metadata = record.metadata
                 if not is_valid_record(metadata):
-                    changes[identifier] = None
                     invalid += 1
+                    log.warning(
+                        "incremental harvest skipped invalid record",
+                        extra={"extra_data": {"identifier": identifier}},
+                    )
                     continue
                 item = record_to_item(
                     metadata,

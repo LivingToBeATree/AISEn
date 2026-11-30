@@ -567,6 +567,52 @@ def test_incremental_harvest_merges_updates_additions_and_tombstones(tmp_path):
     assert stats["records_added"] == 1
 
 
+def test_incremental_harvest_skips_invalid_records_without_deleting_existing(tmp_path):
+    output = _write_existing_documents(
+        tmp_path / "documents.json",
+        [{
+            "title": "Existing paper",
+            "creators": ["A"],
+            "description": "Previously stored abstract " + "x" * 60,
+            "url": "http://x/existing.pdf",
+            "date": "2024",
+            "oai_identifier": "oai:test:existing",
+            "oai_datestamp": "2026-11-20",
+        }],
+    )
+    client = FakeSyncClient([
+        FakeSyncRecord(
+            "oai:test:existing",
+            "2026-11-29",
+            make_metadata("Existing paper", "temporarily missing abstract"),
+        ),
+        FakeSyncRecord(
+            "oai:test:new-invalid",
+            "2026-11-29",
+            make_metadata("New paper", "short"),
+        ),
+    ])
+    stats = {}
+
+    result = ingest.incremental_harvest(
+        output=output,
+        temp_dir=tmp_path / "temp",
+        now=datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc),
+        sickle_client=client,
+        stats=stats,
+    )
+
+    merged = json.loads(output.read_text(encoding="utf-8"))
+    assert len(merged) == 1
+    assert merged[0]["oai_identifier"] == "oai:test:existing"
+    assert merged[0]["description"] == "Previously stored abstract " + "x" * 60
+    assert result["invalid"] == 2
+    assert result["records_added"] == 0
+    assert result["records_removed"] == 0
+    assert result["deleted_identifiers"] == []
+    assert stats["invalid"] == 2
+
+
 def test_incremental_harvest_reuses_overlapping_date_window(tmp_path):
     output = _write_existing_documents(
         tmp_path / "documents.json",
