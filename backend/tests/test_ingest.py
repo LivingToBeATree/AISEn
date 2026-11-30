@@ -1033,6 +1033,40 @@ def test_successful_sync_clears_previous_oai_failure_marker(tmp_path, monkeypatc
 
 
 
+@pytest.mark.parametrize("override", ["--json", "--db"])
+def test_main_sync_refuses_per_run_corpus_or_database_overrides(
+    tmp_path, monkeypatch, override
+):
+    import dataclasses
+
+    data_dir = tmp_path / "configured"
+    settings = dataclasses.replace(
+        ingest.SETTINGS,
+        ingest_json_path=str(data_dir / "documents.json"),
+        db_path=str(data_dir / "vector_db"),
+        temp_dir=str(data_dir / "temp"),
+    )
+    monkeypatch.setattr(ingest, "SETTINGS", settings)
+
+    lock_calls = []
+    monkeypatch.setattr(
+        ingest,
+        "ingest_lock",
+        lambda: lock_calls.append("lock") or nullcontext(),
+    )
+    monkeypatch.setattr(
+        ingest,
+        "incremental_harvest",
+        lambda **kwargs: pytest.fail("sync must be rejected before harvesting"),
+    )
+
+    alternate = tmp_path / (
+        "alternate.json" if override == "--json" else "alternate_db"
+    )
+    assert ingest.main(["--sync", override, str(alternate)]) == 1
+    assert lock_calls == []
+
+
 def test_main_sync_commits_checkpoint_after_chroma_changes(tmp_path, monkeypatch):
     events = []
     sync_state = {
