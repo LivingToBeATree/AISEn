@@ -481,6 +481,8 @@ hang:
   A resume is refused when the corpus fingerprint or model changes. The
   fingerprint covers the ordered stable record IDs and their content/metadata
   hashes, so a partial build cannot mix stale rows or metadata with new vectors.
+  Successful `--upsert` runs refresh the full-corpus hash too, so a subsequent
+  `--index` can recognize the updated corpus without re-embedding every record.
 - **Persisted outcome.** Every *successful* run appends one entry to
   `data/history.json` (append-only JSONL, one line per run) with status, stage,
   timings, counts, skipped records, and `resume_from`. `/ready` surfaces the last
