@@ -166,6 +166,25 @@ The service tolerates missing display keys (they become `""`) but not a changed
 distance metric: if the collection was not created with `hnsw:space=cosine`,
 `skor` is not a similarity. `/ready` reports the metric so this is checkable.
 
+## Blocked incremental syncs
+
+A malformed OAI-PMH record is not silently skipped during `--sync`: a missing
+identifier or datestamp, an invalid datestamp, or a metadata parsing error raises
+`OAIRecordError`. The run logs the greppable marker
+`OAI SYNC BLOCKED | code=OAI_RECORD_BLOCKED` and does **not** advance the sync
+checkpoint. This is intentional: skipping the record and advancing could
+permanently miss an update or withdrawal. The same source record will block
+subsequent daily attempts until the source is corrected.
+
+The CLI writes the latest blocked-record details to
+`data/oai_sync_failure.json`. The API exposes this separately as
+`oai_sync_failure` in `GET /ready`; it does not make an otherwise healthy
+search index return `503`. The `watch` service observes this field and sends
+one webhook alert for each distinct unresolved failure when
+`ALERT_WEBHOOK_URL` is configured. Repeated polls (and timestamp-only retries)
+do not spam the alert. A later fully successful `--sync` removes the marker,
+which produces a recovery notification.
+
 ## Rebuilding from scratch
 
 1. Stop the API server.
