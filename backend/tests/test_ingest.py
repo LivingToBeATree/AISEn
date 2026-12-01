@@ -1,8 +1,10 @@
 import json
+import subprocess
 import sys
 import types
 from contextlib import nullcontext
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 
@@ -598,6 +600,128 @@ def test_incremental_harvest_merges_updates_additions_and_tombstones(tmp_path):
     )
     assert harvested == merged
     assert json.loads(output.read_text(encoding="utf-8")) == merged
+
+
+def test_incremental_harvest_writes_the_journal_before_the_corpus(tmp_path):
+    # A crash between these two writes must leave the journal post-sync and the
+    # corpus pre-sync; the reverse leaves the journal behind the corpus, which a
+    # later --harvest resume would silently undo. Nothing else pins the order.
+    output = _write_existing_documents(
+        tmp_path / "documents.json",
+        [
+            {
+                "title": "Old title",
+                "creators": ["A"],
+                "description": "old abstract",
+                "url": "http://x/update.pdf",
+                "date": "2024",
+                "oai_identifier": "oai:test:update",
+                "oai_datestamp": "2026-11-20",
+            },
+        ],
+    )
+    client = FakeSyncClient([
+        FakeSyncRecord(
+            "oai:test:update",
+            "2026-11-28",
+            make_metadata(
+                "Updated title",
+                "updated abstract " + "a" * 60,
+                creators=["New author"],
+            ),
+        ),
+    ])
+    now = datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc)
+    temp_dir = tmp_path / "temp"
+    journal_path = ingest.harvest_paths(temp_dir)["journal"]
+
+    order = []
+    original = ingest._atomic_write
+
+    def spy(path, text):
+        path = Path(path)
+        if path == journal_path:
+            order.append("journal")
+        elif path == output:
+            order.append("corpus")
+        original(path, text)
+
+    ingest._atomic_write = spy
+    try:
+        ingest.incremental_harvest(
+            output=output,
+            temp_dir=temp_dir,
+            now=now,
+            sickle_client=client,
+        )
+    finally:
+        ingest._atomic_write = original
+
+    # Both writes happened, journal first.
+    assert order == ["journal", "corpus"], order
+
+
+def test_incremental_harvest_writes_the_journal_before_the_corpus_on_replay(
+    tmp_path,
+):
+    # The replay path (a pending sync from an interrupted run) makes the same
+    # two writes and must keep the same order.
+    output = _write_existing_documents(
+        tmp_path / "documents.json",
+        [
+            {
+                "title": "Old title",
+                "creators": ["A"],
+                "description": "old abstract",
+                "url": "http://x/update.pdf",
+                "date": "2024",
+                "oai_identifier": "oai:test:update",
+                "oai_datestamp": "2026-11-20",
+            },
+        ],
+    )
+    temp_dir = tmp_path / "temp"
+    temp_dir.mkdir()
+    journal_path = ingest.harvest_paths(temp_dir)["journal"]
+    # A pending sync left behind by an interrupted run: the same shape
+    # `incremental_harvest` writes, read back on the next call.
+    updated = {
+        "title": "Updated title",
+        "creators": ["New author"],
+        "description": "updated abstract " + "a" * 60,
+        "url": "http://x/update.pdf",
+        "date": "2024",
+        "oai_identifier": "oai:test:update",
+        "oai_datestamp": "2026-11-28",
+    }
+    pending = {
+        "endpoint": ingest.settings.get().oai_endpoint,
+        "state": {"endpoint": ingest.settings.get().oai_endpoint},
+        "changes": [{"identifier": "oai:test:update", "item": updated}],
+        "result": {"records_seen": 1},
+    }
+    ingest.sync_pending_path(temp_dir).write_text(
+        json.dumps(pending), encoding="utf-8"
+    )
+
+    order = []
+    original = ingest._atomic_write
+
+    def spy(path, text):
+        path = Path(path)
+        if path == journal_path:
+            order.append("journal")
+        elif path == output:
+            order.append("corpus")
+        original(path, text)
+
+    ingest._atomic_write = spy
+    try:
+        ingest.incremental_harvest(output=output, temp_dir=temp_dir)
+    finally:
+        ingest._atomic_write = original
+
+    assert order == ["journal", "corpus"], order
 
 
 def test_incremental_harvest_initial_window_uses_latest_baseline_datestamp(tmp_path):
@@ -2785,3 +2909,91 @@ def test_upsert_index_metadata_only_change_reports_nothing_added(tmp_path):
     # It updated an existing row; it inserted none.
     assert stats["metadata_updated"] == 1
     assert stats["added"] == 0
+
+
+# ---------- `python -m` module resolution ----------
+def test_journal_write_resolves_the_module_under_main(tmp_path):
+    # The CLI registers the ingest module as `__main__`, never under its package
+    # name; every other test reaches it through `from ingestion import ingest`,
+    # so the suite never saw the `KeyError` this guards. A subprocess is needed
+    # because this process already has `ingestion.ingest` in `sys.modules`, and
+    # deleting it here would break the rest of the run.
+    #
+    # Two lookups go through `__main__`, and this one run has to prove both:
+    # `journal._write` and `index._ingest_module()`. Each is read from disk, not
+    # from a call log, so a module that resolves but writes the wrong path still
+    # fails.
+    document = {
+        "title": "Judul",
+        "description": "Abstrak",
+        "creators": ["Penulis"],
+        "url": "https://example.test/1",
+        "oai_identifier": "oai:probe:1",
+        "oai_datestamp": "2026-01-01T00:00:00Z",
+    }
+    data_path = tmp_path / "documents.json"
+    data_path.write_text(json.dumps([document]), encoding="utf-8")
+    db_path = tmp_path / "vector_db"
+    temp_dir = tmp_path / "temp"
+    journal_path = temp_dir / "harvest.jsonl"
+    state_path = temp_dir / "index_state.json"
+    script = (
+        "import json, sys, types\n"
+        "import ingestion.index as index\n"
+        "import ingestion.journal as journal\n"
+        "sys.modules.pop('ingestion.ingest', None)\n"
+        "STORED = []\n"
+        "class Model:\n"
+        "    def encode(self, texts, **kwargs):\n"
+        "        import numpy\n"
+        "        return numpy.ones((len(texts), 3), dtype='float32')\n"
+        "class Collection:\n"
+        "    metadata = None\n"
+        "    def get(self, **kwargs):\n"
+        "        return {'ids': []}\n"
+        "    def count(self):\n"
+        "        return 1\n"
+        "    def add(self, **kwargs):\n"
+        "        STORED.extend(kwargs['ids'])\n"
+        "class Client:\n"
+        "    def get_collection(self, name):\n"
+        "        return Collection()\n"
+        "    def get_or_create_collection(self, name, metadata=None):\n"
+        "        return Collection()\n"
+        "    def delete_collection(self, name):\n"
+        "        pass\n"
+        # The shape `python -m ingestion.ingest` leaves behind: the module under
+        # `__main__`, the only names the two lookups need.
+        "main = types.ModuleType('__main__')\n"
+        "main._atomic_write = journal._atomic_write\n"
+        "main.chromadb = types.SimpleNamespace(\n"
+        "    PersistentClient=lambda **kwargs: Client(),\n"
+        ")\n"
+        "sys.modules['__main__'] = main\n"
+        # 1. `journal._write` -- the harvest journal snapshot is a real write.
+        "journal._write_harvest_journal_snapshot(\n"
+        f"    [{{'oai_identifier': 'oai:probe:1', 'title': 'Judul'}}], {str(temp_dir)!r},\n"
+        ")\n"
+        # 2. `index._ingest_module()` -- `build_index` touches it first at
+        #    line 428; the run then writes the resume state through
+        #    `journal._write`, so the file on disk proves both sites ran.
+        "index.build_index(\n"
+        f"    json_path={str(data_path)!r}, db_path={str(db_path)!r},\n"
+        "    model=Model(), client=Client(), fresh=True,\n"
+        f"    temp_dir={str(temp_dir)!r},\n"
+        ")\n"
+        "print(json.dumps(STORED))\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=str(Path(__file__).resolve().parent.parent),
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert journal_path.read_text(encoding="utf-8") == json.dumps(
+        {"oai_identifier": "oai:probe:1", "title": "Judul", "_identifier": "oai:probe:1"},
+        ensure_ascii=False,
+    ) + "\n"
+    stored = json.loads(result.stdout)
+    assert len(stored) == 1 and stored[0].startswith("record_")
