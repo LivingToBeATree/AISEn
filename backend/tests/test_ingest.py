@@ -9,7 +9,12 @@ from pathlib import Path
 import pytest
 
 from ingestion import harvest as harvest_module
-from ingestion import ingest, settings as ingestion_settings
+from ingestion import index as index_module
+from ingestion import sync as sync_module
+from ingestion import (
+    ingest, journal, locking, paths, reporting, settings as ingestion_settings,
+    sync_state,
+)
 
 
 class FakeRecord:
@@ -44,7 +49,7 @@ def harvest_into(tmp_path, **kwargs):
     """
     kwargs.setdefault("output", tmp_path / "clean.json")
     kwargs["temp_dir"] = tmp_path / "temp"
-    return ingest.harvest(**kwargs)
+    return harvest_module.harvest(**kwargs)
 
 
 def test_harvest_skips_admin_short_and_broken_records(tmp_path):
@@ -83,8 +88,8 @@ def test_harvest_journal_preserves_oai_datestamp(tmp_path):
     ]
 
     items = harvest_into(tmp_path, target=10, records=records)
-    journal_items, _ = ingest._read_journal(
-        ingest.harvest_paths(tmp_path / "temp")["journal"]
+    journal_items, _ = journal._read_journal(
+        paths.harvest_paths(tmp_path / "temp")["journal"]
     )
 
     assert items[0]["oai_datestamp"] == "2026-11-28"
@@ -272,7 +277,7 @@ def test_harvest_fresh_flag_discards_the_journal(tmp_path):
 
 def _write_journal_lines(temp_dir, items):
     """Write journal lines the way `commit_page` does, identifier included."""
-    journal = ingest.harvest_paths(temp_dir)["journal"]
+    journal = paths.harvest_paths(temp_dir)["journal"]
     journal.parent.mkdir(parents=True, exist_ok=True)
     lines = []
     for item in items:
@@ -304,7 +309,7 @@ def _harvest_settings(tmp_path, monkeypatch):
     import dataclasses
 
     settings = dataclasses.replace(
-        ingest.SETTINGS,
+        ingestion_settings.SETTINGS,
         ingest_json_path=str(tmp_path / "clean.json"),
         temp_dir=str(tmp_path / "temp"),
     )
@@ -313,7 +318,7 @@ def _harvest_settings(tmp_path, monkeypatch):
 
 
 def _pending_sync(settings, items):
-    path = ingest.sync_pending_path()
+    path = paths.sync_pending_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         json.dumps({
@@ -344,7 +349,7 @@ def test_harvest_does_not_resume_a_journal_an_interrupted_sync_left_stale(
         [_corpus_item("Kept", "oai:test:kept"), withdrawn],
     )
     _pending_sync(settings, [withdrawn])
-    ingest.harvest_paths()["state"].write_text(
+    paths.harvest_paths()["state"].write_text(
         json.dumps({"next_token": "offset=100", "scanned": 2}), encoding="utf-8"
     )
 
@@ -365,7 +370,7 @@ def test_harvest_does_not_resume_a_journal_an_interrupted_sync_left_stale(
         "oai:test:kept",
         "oai:test:new",
     ]
-    assert ingest.sync_pending_path().exists()
+    assert paths.sync_pending_path().exists()
 
 
 def test_harvest_warns_when_the_rebuild_discards_an_unreadable_corpus(
@@ -406,7 +411,7 @@ def test_harvest_ignoring_a_stale_journal_keeps_the_cursor(tmp_path, monkeypatch
     _write_existing_documents(tmp_path / "clean.json", [])
     _write_journal_lines(tmp_path / "temp", [withdrawn])
     _pending_sync(settings, [withdrawn])
-    ingest.harvest_paths()["state"].write_text(
+    paths.harvest_paths()["state"].write_text(
         json.dumps({"next_token": "offset=100", "scanned": 2}), encoding="utf-8"
     )
 
@@ -729,7 +734,7 @@ def test_incremental_harvest_merges_updates_additions_and_tombstones(tmp_path):
     temp_dir = tmp_path / "temp"
     stats = {}
 
-    result = ingest.incremental_harvest(
+    result = sync_module.incremental_harvest(
         output=output,
         temp_dir=temp_dir,
         now=now,
@@ -762,9 +767,9 @@ def test_incremental_harvest_merges_updates_additions_and_tombstones(tmp_path):
 
     # A later --harvest must reconstruct the current synced corpus, not the
     # pre-sync records from an older append-only journal.
-    journal_items, _ = ingest._read_journal(ingest.harvest_paths(temp_dir)["journal"])
+    journal_items, _ = journal._read_journal(paths.harvest_paths(temp_dir)["journal"])
     assert journal_items == merged
-    harvested = ingest.harvest(
+    harvested = harvest_module.harvest(
         target=len(merged),
         output=output,
         temp_dir=temp_dir,
@@ -805,7 +810,7 @@ def test_incremental_harvest_writes_the_journal_before_the_corpus(tmp_path):
     ])
     now = datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc)
     temp_dir = tmp_path / "temp"
-    journal_path = ingest.harvest_paths(temp_dir)["journal"]
+    journal_path = paths.harvest_paths(temp_dir)["journal"]
 
     order = []
     original = ingest._atomic_write
@@ -820,7 +825,7 @@ def test_incremental_harvest_writes_the_journal_before_the_corpus(tmp_path):
 
     ingest._atomic_write = spy
     try:
-        ingest.incremental_harvest(
+        sync_module.incremental_harvest(
             output=output,
             temp_dir=temp_dir,
             now=now,
@@ -854,7 +859,7 @@ def test_incremental_harvest_writes_the_journal_before_the_corpus_on_replay(
     )
     temp_dir = tmp_path / "temp"
     temp_dir.mkdir()
-    journal_path = ingest.harvest_paths(temp_dir)["journal"]
+    journal_path = paths.harvest_paths(temp_dir)["journal"]
     # A pending sync left behind by an interrupted run: the same shape
     # `incremental_harvest` writes, read back on the next call.
     updated = {
@@ -867,12 +872,12 @@ def test_incremental_harvest_writes_the_journal_before_the_corpus_on_replay(
         "oai_datestamp": "2026-11-28",
     }
     pending = {
-        "endpoint": ingest.settings.get().oai_endpoint,
-        "state": {"endpoint": ingest.settings.get().oai_endpoint},
+        "endpoint": ingestion_settings.get().oai_endpoint,
+        "state": {"endpoint": ingestion_settings.get().oai_endpoint},
         "changes": [{"identifier": "oai:test:update", "item": updated}],
         "result": {"records_seen": 1},
     }
-    ingest.sync_pending_path(temp_dir).write_text(
+    paths.sync_pending_path(temp_dir).write_text(
         json.dumps(pending), encoding="utf-8"
     )
 
@@ -889,7 +894,7 @@ def test_incremental_harvest_writes_the_journal_before_the_corpus_on_replay(
 
     ingest._atomic_write = spy
     try:
-        ingest.incremental_harvest(output=output, temp_dir=temp_dir)
+        sync_module.incremental_harvest(output=output, temp_dir=temp_dir)
     finally:
         ingest._atomic_write = original
 
@@ -923,7 +928,7 @@ def test_incremental_harvest_initial_window_uses_latest_baseline_datestamp(tmp_p
     client = FakeSyncClient([])
     now = datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc)
 
-    result = ingest.incremental_harvest(
+    result = sync_module.incremental_harvest(
         output=output,
         temp_dir=tmp_path / "temp",
         now=now,
@@ -951,7 +956,7 @@ def test_incremental_harvest_initial_window_falls_back_without_baseline_datestam
     client = FakeSyncClient([])
     now = datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc)
 
-    result = ingest.incremental_harvest(
+    result = sync_module.incremental_harvest(
         output=output,
         temp_dir=tmp_path / "temp",
         now=now,
@@ -989,7 +994,7 @@ def test_incremental_harvest_skips_invalid_records_without_deleting_existing(tmp
     ])
     stats = {}
 
-    result = ingest.incremental_harvest(
+    result = sync_module.incremental_harvest(
         output=output,
         temp_dir=tmp_path / "temp",
         now=datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc),
@@ -1035,7 +1040,7 @@ def test_incremental_harvest_handles_no_records_match(tmp_path):
             return empty_stream()
 
     stats = {}
-    result = ingest.incremental_harvest(
+    result = sync_module.incremental_harvest(
         output=output,
         temp_dir=tmp_path / "temp",
         now=datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc),
@@ -1068,7 +1073,7 @@ def test_incremental_harvest_reuses_overlapping_date_window(tmp_path):
     temp.mkdir()
     (temp / "oai_sync_state.json").write_text(
         json.dumps({
-            "endpoint": ingest.SETTINGS.oai_endpoint,
+            "endpoint": ingestion_settings.SETTINGS.oai_endpoint,
             "granularity": "YYYY-MM-DD",
             "last_until": "2026-11-27",
         }),
@@ -1077,7 +1082,7 @@ def test_incremental_harvest_reuses_overlapping_date_window(tmp_path):
     client = FakeSyncClient([])
     now = datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc)
 
-    result = ingest.incremental_harvest(
+    result = sync_module.incremental_harvest(
         output=output,
         temp_dir=temp,
         now=now,
@@ -1111,7 +1116,7 @@ def test_incremental_harvest_formats_second_granularity(tmp_path):
     )
     now = datetime(2026, 11, 29, 12, 34, 56, tzinfo=timezone.utc)
 
-    result = ingest.incremental_harvest(
+    result = sync_module.incremental_harvest(
         output=output,
         temp_dir=tmp_path / "temp",
         now=now,
@@ -1143,13 +1148,13 @@ def test_incremental_harvest_replays_pending_changes_after_interruption(tmp_path
         ),
     ])
     now = datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc)
-    first = ingest.incremental_harvest(
+    first = sync_module.incremental_harvest(
         output=output,
         temp_dir=tmp_path / "temp",
         now=now,
         sickle_client=client,
     )
-    pending_path = ingest.sync_pending_path(tmp_path / "temp")
+    pending_path = paths.sync_pending_path(tmp_path / "temp")
     assert pending_path.exists()
     assert first["deleted_identifiers"] == ["oai:test:delete"]
 
@@ -1164,7 +1169,7 @@ def test_incremental_harvest_replays_pending_changes_after_interruption(tmp_path
         def ListRecords(self, **params):
             raise AssertionError("pending sync must replay without calling OAI")
 
-    replayed = ingest.incremental_harvest(
+    replayed = sync_module.incremental_harvest(
         output=output,
         temp_dir=tmp_path / "temp",
         now=now,
@@ -1174,17 +1179,17 @@ def test_incremental_harvest_replays_pending_changes_after_interruption(tmp_path
     assert replayed["deleted_identifiers"] == ["oai:test:delete"]
     assert replayed["state"] == first["state"]
     assert json.loads(output.read_text(encoding="utf-8")) == []
-    journal_items, _ = ingest._read_journal(
-        ingest.harvest_paths(tmp_path / "temp")["journal"]
+    journal_items, _ = journal._read_journal(
+        paths.harvest_paths(tmp_path / "temp")["journal"]
     )
     assert journal_items == []
 
-    ingest.save_incremental_sync_state(
+    sync_state.save_incremental_sync_state(
         replayed["state"],
         temp_dir=tmp_path / "temp",
     )
     assert not pending_path.exists()
-    assert ingest.sync_state_path(tmp_path / "temp").exists()
+    assert paths.sync_state_path(tmp_path / "temp").exists()
 
 
 def test_incremental_harvest_refuses_legacy_documents(tmp_path):
@@ -1201,7 +1206,7 @@ def test_incremental_harvest_refuses_legacy_documents(tmp_path):
     client = FakeSyncClient([])
 
     with pytest.raises(ValueError, match="without OAI identifiers"):
-        ingest.incremental_harvest(
+        sync_module.incremental_harvest(
             output=output,
             temp_dir=tmp_path / "temp",
             sickle_client=client,
@@ -1239,10 +1244,10 @@ def test_incremental_harvest_does_not_advance_after_bad_record(tmp_path):
             raise RuntimeError("metadata parser failed")
 
     with pytest.raises(
-        ingest.OAIRecordError,
+        harvest_module.OAIRecordError,
         match="OAI_RECORD_BLOCKED.*could not process record",
     ):
-        ingest.incremental_harvest(
+        sync_module.incremental_harvest(
             output=output,
             temp_dir=tmp_path / "temp",
             sickle_client=FakeSyncClient([BrokenRecord()]),
@@ -1274,8 +1279,8 @@ def test_incremental_harvest_classifies_missing_header_fields_as_blocked(tmp_pat
     ]
 
     for record, message in cases:
-        with pytest.raises(ingest.OAIRecordError, match=message):
-            ingest.incremental_harvest(
+        with pytest.raises(harvest_module.OAIRecordError, match=message):
+            sync_module.incremental_harvest(
                 output=output,
                 temp_dir=tmp_path / "temp",
                 sickle_client=FakeSyncClient([record]),
@@ -1299,7 +1304,7 @@ def test_main_persists_greppable_oai_record_failure(tmp_path, monkeypatch, caplo
     monkeypatch.setattr(ingest, "ingest_lock", lambda: nullcontext())
 
     def blocked_sync(**kwargs):
-        raise ingest.OAIRecordError(
+        raise harvest_module.OAIRecordError(
             "OAI_RECORD_BLOCKED: record 'oai:test:broken' has no valid metadata"
         )
 
@@ -1346,7 +1351,7 @@ def test_successful_sync_clears_previous_oai_failure_marker(tmp_path, monkeypatc
         "incremental_harvest",
         lambda **kwargs: {
             "state": {
-                "endpoint": ingest.SETTINGS.oai_endpoint,
+                "endpoint": ingestion_settings.SETTINGS.oai_endpoint,
                 "granularity": "YYYY-MM-DD",
                 "last_until": "2026-11-29",
             },
@@ -1403,7 +1408,7 @@ def test_main_sync_refuses_per_run_corpus_or_database_overrides(
 
     data_dir = tmp_path / "configured"
     settings = dataclasses.replace(
-        ingest.SETTINGS,
+        ingestion_settings.SETTINGS,
         ingest_json_path=str(data_dir / "documents.json"),
         db_path=str(data_dir / "vector_db"),
         temp_dir=str(data_dir / "temp"),
@@ -1437,15 +1442,15 @@ def test_main_all_resets_incremental_sync_state_after_harvest_and_index(
     data_dir = tmp_path / "data"
     temp_dir = data_dir / "temp"
     settings = dataclasses.replace(
-        ingest.SETTINGS,
+        ingestion_settings.SETTINGS,
         ingest_json_path=str(data_dir / "documents.json"),
         temp_dir=str(temp_dir),
     )
     monkeypatch.setattr(ingestion_settings, "_current", settings)
     monkeypatch.setattr(ingest, "ingest_lock", lambda: nullcontext())
 
-    state_path = ingest.sync_state_path()
-    pending_path = ingest.sync_pending_path()
+    state_path = paths.sync_state_path()
+    pending_path = paths.sync_pending_path()
     state_path.parent.mkdir(parents=True, exist_ok=True)
     state_path.write_text(json.dumps({"last_until": "2026-11-29"}), encoding="utf-8")
     pending_path.write_text(json.dumps({"changes": []}), encoding="utf-8")
@@ -1475,7 +1480,7 @@ def test_main_all_resets_incremental_sync_state_after_harvest_and_index(
 def test_main_sync_commits_checkpoint_after_chroma_changes(tmp_path, monkeypatch, caplog):
     events = []
     sync_state = {
-        "endpoint": ingest.SETTINGS.oai_endpoint,
+        "endpoint": ingestion_settings.SETTINGS.oai_endpoint,
         "granularity": "YYYY-MM-DD",
         "last_until": "2026-11-29",
     }
@@ -1552,7 +1557,7 @@ def test_main_sync_uses_real_upsert_index(tmp_path, monkeypatch):
     json_path = _write_json(data_dir, n=2)
     db_path = tmp_path / "vector_db"
     settings = dataclasses.replace(
-        ingest.SETTINGS,
+        ingestion_settings.SETTINGS,
         ingest_json_path=str(json_path),
         db_path=str(db_path),
         temp_dir=str(data_dir / "temp"),
@@ -1560,7 +1565,7 @@ def test_main_sync_uses_real_upsert_index(tmp_path, monkeypatch):
     monkeypatch.setattr(ingestion_settings, "_current", settings)
 
     client = FakeClient()
-    ingest.build_index(
+    index_module.build_index(
         json_path=json_path,
         model=FakeModel(),
         client=client,
@@ -1607,7 +1612,7 @@ def test_main_sync_uses_real_upsert_index(tmp_path, monkeypatch):
     assert ingest.main(["--sync"]) == 0
 
     updated_items = json.loads(json_path.read_text(encoding="utf-8"))
-    updated_id = ingest._record_id(updated_items[0])
+    updated_id = index_module._record_id(updated_items[0])
     stored_metadata = client.collection.records[updated_id]["metadata"]
     assert stored_metadata["date"] == "2025"
     assert run_summary["counts"]["documents_metadata_updated"] == 1
@@ -1616,17 +1621,17 @@ def test_main_sync_uses_real_upsert_index(tmp_path, monkeypatch):
 
 
 def test_incremental_sync_state_is_saved_only_on_explicit_commit(tmp_path):
-    path = ingest.sync_state_path(tmp_path)
-    pending = ingest.sync_pending_path(tmp_path)
+    path = paths.sync_state_path(tmp_path)
+    pending = paths.sync_pending_path(tmp_path)
     assert not path.exists()
 
     state = {
-        "endpoint": ingest.SETTINGS.oai_endpoint,
+        "endpoint": ingestion_settings.SETTINGS.oai_endpoint,
         "granularity": "YYYY-MM-DD",
         "last_until": "2026-11-29",
     }
     pending.write_text(json.dumps({"pending": True}), encoding="utf-8")
-    ingest.save_incremental_sync_state(state, temp_dir=tmp_path)
+    sync_state.save_incremental_sync_state(state, temp_dir=tmp_path)
 
     assert json.loads(path.read_text(encoding="utf-8")) == state
     assert not pending.exists()
@@ -1751,15 +1756,15 @@ def test_build_index_cosine_batches_and_metadata(tmp_path):
     json_path = _write_json(tmp_path)
 
     client = FakeClient()
-    total = ingest.build_index(
+    total = index_module.build_index(
         json_path=json_path, batch_size=2, model=FakeModel(), client=client
     )
 
     assert total == 3
-    assert client.deleted == ingest.SETTINGS.collection_name
+    assert client.deleted == ingestion_settings.SETTINGS.collection_name
     assert client.created_metadata["hnsw:space"] == "cosine"
-    assert client.created_metadata["embedding_model"] == ingest.SETTINGS.model_name
-    assert client.created_metadata["id_scheme"] == ingest.INDEX_ID_SCHEME
+    assert client.created_metadata["embedding_model"] == ingestion_settings.SETTINGS.model_name
+    assert client.created_metadata["id_scheme"] == index_module.INDEX_ID_SCHEME
     assert client.created_metadata["corpus_hash"]
     assert [len(b["ids"]) for b in client.collection.batches] == [2, 1]
     assert client.collection.batches[0]["metadatas"][0]["creators"] == "A, B"
@@ -1769,7 +1774,7 @@ def test_build_index_cosine_batches_and_metadata(tmp_path):
 def test_build_index_tolerates_missing_collection(tmp_path):
     # First build: deleting a collection that does not exist is not an error.
     client = FakeClient(missing=True)
-    assert ingest.build_index(
+    assert index_module.build_index(
         json_path=_write_json(tmp_path), model=FakeModel(), client=client
     ) == 3
 
@@ -1790,7 +1795,7 @@ def test_build_index_survives_null_creator_in_json(tmp_path):
     json_path.write_text(json.dumps(data), encoding="utf-8")
 
     client = FakeClient()
-    ingest.build_index(json_path=json_path, model=FakeModel(), client=client)
+    index_module.build_index(json_path=json_path, model=FakeModel(), client=client)
 
     assert client.collection.batches[0]["metadatas"][0]["creators"] == "A"
 
@@ -1799,7 +1804,7 @@ def test_build_index_rejects_empty_json(tmp_path):
     json_path = tmp_path / "clean.json"
     json_path.write_text("[]", encoding="utf-8")
     with pytest.raises(ValueError, match="empty"):
-        ingest.build_index(json_path=json_path, model=FakeModel(), client=FakeClient())
+        index_module.build_index(json_path=json_path, model=FakeModel(), client=FakeClient())
 
 
 class CountingCollection(FakeCollection):
@@ -1880,20 +1885,20 @@ def test_index_resume_skips_rows_already_stored(tmp_path):
     # First run dies after storing 2 of the 4 rows.
     first = CountingClient(fail_after=2)
     with pytest.raises(KeyboardInterrupt):
-        ingest.build_index(
+        index_module.build_index(
             json_path=json_path,
             model=FakeModel(),
             client=first,
             batch_size=2,
             temp_dir=temp,
         )
-    assert first.deleted == ingest.SETTINGS.collection_name
+    assert first.deleted == ingestion_settings.SETTINGS.collection_name
     assert first.collection.count() == 2
 
     # Second run: same corpus, so it continues. The collection survives and only
     # the missing rows are embedded and added.
     model = CountingModel()
-    total = ingest.build_index(
+    total = index_module.build_index(
         json_path=json_path,
         model=model,
         client=CountingClient(collection=first.collection, refuse_delete=True),
@@ -1904,7 +1909,7 @@ def test_index_resume_skips_rows_already_stored(tmp_path):
     assert total == 4
     stored = [i for batch in first.collection.batches for i in batch["ids"]]
     expected = [
-        ingest._record_id(item)
+        index_module._record_id(item)
         for item in json.loads(json_path.read_text(encoding="utf-8"))
     ]
     assert stored == expected
@@ -1929,7 +1934,7 @@ def test_index_resume_after_the_encode_phase(tmp_path):
             return FakeEmbeddings([[1.0, 0.0] for _ in documents])
 
     with pytest.raises(KeyboardInterrupt):
-        ingest.build_index(
+        index_module.build_index(
             json_path=json_path,
             model=DyingModel(),
             client=CountingClient(),
@@ -1945,7 +1950,7 @@ def test_index_resume_after_the_encode_phase(tmp_path):
             return FakeEmbeddings([[1.0, 0.0] for _ in documents])
 
     client = CountingClient()
-    total = ingest.build_index(
+    total = index_module.build_index(
         json_path=json_path,
         model=ResumedModel(),
         client=client,
@@ -1964,7 +1969,7 @@ def test_index_restarts_when_the_corpus_changed(tmp_path):
     temp = tmp_path / "temp"
 
     with pytest.raises(KeyboardInterrupt):
-        ingest.build_index(
+        index_module.build_index(
             json_path=json_path,
             model=FakeModel(),
             client=CountingClient(fail_after=2),
@@ -1976,12 +1981,12 @@ def test_index_restarts_when_the_corpus_changed(tmp_path):
     # a partial collection cannot be topped up.
     _write_json(tmp_path, n=5)
     client = CountingClient()
-    total = ingest.build_index(
+    total = index_module.build_index(
         json_path=json_path, model=FakeModel(), client=client, temp_dir=temp
     )
 
     assert total == 5
-    assert client.deleted == ingest.SETTINGS.collection_name
+    assert client.deleted == ingestion_settings.SETTINGS.collection_name
     assert [len(b["ids"]) for b in client.collection.batches] == [5]
 
 
@@ -1992,7 +1997,7 @@ def test_index_restarts_when_the_model_changed(tmp_path, monkeypatch):
     temp = tmp_path / "temp"
 
     with pytest.raises(KeyboardInterrupt):
-        ingest.build_index(
+        index_module.build_index(
             json_path=json_path,
             model=FakeModel(),
             client=CountingClient(fail_after=2),
@@ -2008,12 +2013,12 @@ def test_index_restarts_when_the_model_changed(tmp_path, monkeypatch):
         dataclasses.replace(ingestion_settings.get(), model_name="other/model"),
     )
     client = CountingClient()
-    total = ingest.build_index(
+    total = index_module.build_index(
         json_path=json_path, model=FakeModel(), client=client, temp_dir=temp
     )
 
     assert total == 4
-    assert client.deleted == ingest.SETTINGS.collection_name
+    assert client.deleted == ingestion_settings.SETTINGS.collection_name
 
 
 def test_index_resume_after_an_insert_kill_reuses_the_complete_cache(tmp_path):
@@ -2024,7 +2029,7 @@ def test_index_resume_after_an_insert_kill_reuses_the_complete_cache(tmp_path):
     temp = tmp_path / "temp"
 
     with pytest.raises(KeyboardInterrupt):
-        ingest.build_index(
+        index_module.build_index(
             json_path=json_path,
             model=FakeModel(),
             client=CountingClient(fail_after=2),
@@ -2036,7 +2041,7 @@ def test_index_resume_after_an_insert_kill_reuses_the_complete_cache(tmp_path):
     assert (temp / "index_vectors.npy").exists()
 
     model = CountingModel()
-    ingest.build_index(
+    index_module.build_index(
         json_path=json_path,
         model=model,
         client=CountingClient(),
@@ -2053,7 +2058,7 @@ def test_index_fresh_flag_clears_the_state(tmp_path):
     temp = tmp_path / "temp"
 
     with pytest.raises(KeyboardInterrupt):
-        ingest.build_index(
+        index_module.build_index(
             json_path=json_path,
             model=FakeModel(),
             client=CountingClient(fail_after=2),
@@ -2063,7 +2068,7 @@ def test_index_fresh_flag_clears_the_state(tmp_path):
     assert (temp / "index_state.json").exists()
 
     client = CountingClient()
-    ingest.build_index(
+    index_module.build_index(
         json_path=json_path,
         model=FakeModel(),
         client=client,
@@ -2071,7 +2076,7 @@ def test_index_fresh_flag_clears_the_state(tmp_path):
         temp_dir=temp,
     )
 
-    assert client.deleted == ingest.SETTINGS.collection_name
+    assert client.deleted == ingestion_settings.SETTINGS.collection_name
     # The marker and the cache are gone once the build finishes, so a later run
     # cannot resume against a build that already completed.
     assert not (temp / "index_state.json").exists()
@@ -2082,7 +2087,7 @@ def test_successful_index_leaves_no_resume_state(tmp_path):
     json_path = _write_json(tmp_path)
     temp = tmp_path / "temp"
 
-    ingest.build_index(
+    index_module.build_index(
         json_path=json_path,
         model=FakeModel(),
         client=CountingClient(),
@@ -2102,7 +2107,7 @@ def test_successful_index_leaves_no_resume_state(tmp_path):
 def test_build_index_skips_an_identical_stable_corpus(tmp_path):
     json_path = _write_json(tmp_path, n=2)
     client = FakeClient()
-    ingest.build_index(json_path=json_path, model=FakeModel(), client=client)
+    index_module.build_index(json_path=json_path, model=FakeModel(), client=client)
 
     # The first build intentionally deletes/recreates the empty test collection.
     # Reset the observation so this assertion covers only the second invocation.
@@ -2110,7 +2115,7 @@ def test_build_index_skips_an_identical_stable_corpus(tmp_path):
 
     model = CountingModel()
     batches_before = len(client.collection.batches)
-    total = ingest.build_index(
+    total = index_module.build_index(
         json_path=json_path,
         model=model,
         client=client,
@@ -2125,7 +2130,7 @@ def test_build_index_skips_an_identical_stable_corpus(tmp_path):
 def test_upsert_index_updates_only_changed_and_new_records(tmp_path):
     json_path = _write_json(tmp_path, n=3)
     client = FakeClient()
-    ingest.build_index(json_path=json_path, model=FakeModel(), client=client)
+    index_module.build_index(json_path=json_path, model=FakeModel(), client=client)
     original_ids = list(client.collection.records)
 
     data = json.loads(json_path.read_text(encoding="utf-8"))
@@ -2143,7 +2148,7 @@ def test_upsert_index_updates_only_changed_and_new_records(tmp_path):
 
     model = CountingModel()
     stats = {}
-    updated = ingest.upsert_index(
+    updated = index_module.upsert_index(
         json_path=json_path,
         model=model,
         client=client,
@@ -2171,7 +2176,7 @@ def test_upsert_index_updates_only_changed_and_new_records(tmp_path):
 def test_upsert_index_refreshes_corpus_hash_for_following_full_index(tmp_path):
     json_path = _write_json(tmp_path, n=2)
     client = FakeClient()
-    ingest.build_index(json_path=json_path, model=FakeModel(), client=client)
+    index_module.build_index(json_path=json_path, model=FakeModel(), client=client)
 
     data = json.loads(json_path.read_text(encoding="utf-8"))
     data[0]["description"] = "abstrak yang telah diperbarui"
@@ -2186,14 +2191,14 @@ def test_upsert_index_refreshes_corpus_hash_for_following_full_index(tmp_path):
     })
     json_path.write_text(json.dumps(data), encoding="utf-8")
 
-    ingest.upsert_index(
+    index_module.upsert_index(
         json_path=json_path,
         model=FakeModel(),
         client=client,
     )
 
-    expected_fingerprint = ingest._corpus_fingerprint([
-        f"{ingest._record_id(item)}:{ingest._index_payload(item)[1]['record_hash']}"
+    expected_fingerprint = index_module._corpus_fingerprint([
+        f"{index_module._record_id(item)}:{index_module._index_payload(item)[1]['record_hash']}"
         for item in data
     ])
     assert client.collection.metadata["corpus_hash"] == expected_fingerprint
@@ -2203,7 +2208,7 @@ def test_upsert_index_refreshes_corpus_hash_for_following_full_index(tmp_path):
     client.deleted = None
     batches_before = len(client.collection.batches)
     model = CountingModel()
-    total = ingest.build_index(
+    total = index_module.build_index(
         json_path=json_path,
         model=model,
         client=client,
@@ -2218,7 +2223,7 @@ def test_upsert_index_refreshes_corpus_hash_for_following_full_index(tmp_path):
 def test_upsert_index_updates_metadata_without_reembedding_text(tmp_path):
     json_path = _write_json(tmp_path, n=1)
     client = FakeClient()
-    ingest.build_index(json_path=json_path, model=FakeModel(), client=client)
+    index_module.build_index(json_path=json_path, model=FakeModel(), client=client)
     record_id = next(iter(client.collection.records))
 
     data = json.loads(json_path.read_text(encoding="utf-8"))
@@ -2229,7 +2234,7 @@ def test_upsert_index_updates_metadata_without_reembedding_text(tmp_path):
 
     model = CountingModel()
     stats = {}
-    updated = ingest.upsert_index(
+    updated = index_module.upsert_index(
         json_path=json_path,
         model=model,
         client=client,
@@ -2248,11 +2253,11 @@ def test_upsert_index_updates_metadata_without_reembedding_text(tmp_path):
 def test_upsert_index_skips_unchanged_records_without_loading_model(tmp_path):
     json_path = _write_json(tmp_path, n=2)
     client = FakeClient()
-    ingest.build_index(json_path=json_path, model=FakeModel(), client=client)
+    index_module.build_index(json_path=json_path, model=FakeModel(), client=client)
 
     model = CountingModel()
     stats = {}
-    updated = ingest.upsert_index(
+    updated = index_module.upsert_index(
         json_path=json_path,
         model=model,
         client=client,
@@ -2285,7 +2290,7 @@ def test_upsert_index_requires_an_existing_collection(tmp_path):
         ValueError,
         match="collection does not exist.*run --index",
     ):
-        ingest.upsert_index(
+        index_module.upsert_index(
             json_path=json_path,
             model=FakeModel(),
             client=client,
@@ -2302,12 +2307,12 @@ def test_upsert_index_refuses_legacy_positional_collection(tmp_path):
         def get_collection(self, name):
             self.collection.metadata = {
                 "hnsw:space": "cosine",
-                "embedding_model": ingest.SETTINGS.model_name,
+                "embedding_model": ingestion_settings.SETTINGS.model_name,
             }
             return self.collection
 
     with pytest.raises(ValueError, match="positional IDs"):
-        ingest.upsert_index(
+        index_module.upsert_index(
             json_path=json_path,
             model=FakeModel(),
             client=LegacyClient(),
@@ -2320,16 +2325,16 @@ def test_upsert_index_refuses_legacy_positional_collection(tmp_path):
 def test_delete_index_records_removes_only_existing_oai_ids(tmp_path):
     json_path = _write_json(tmp_path, n=2)
     client = FakeClient()
-    ingest.build_index(json_path=json_path, model=FakeModel(), client=client)
+    index_module.build_index(json_path=json_path, model=FakeModel(), client=client)
 
-    removed = ingest.delete_index_records(
+    removed = index_module.delete_index_records(
         ["oai:test:0", "oai:test:missing"],
         client=client,
     )
 
     assert removed == 1
     assert client.collection.count() == 1
-    assert ingest._record_id(
+    assert index_module._record_id(
         {"oai_identifier": "oai:test:0"}
     ) not in client.collection.records
 
@@ -2339,24 +2344,24 @@ def test_delete_index_records_rejects_a_mismatched_embedding_model():
     client = FakeClient()
     client.collection.metadata = {
         "hnsw:space": "cosine",
-        "id_scheme": ingest.INDEX_ID_SCHEME,
+        "id_scheme": index_module.INDEX_ID_SCHEME,
         "embedding_model": "different-embedding-model",
     }
 
     with pytest.raises(ValueError, match="different embedding model"):
-        ingest.delete_index_records(["oai:test:withdrawn"], client=client)
+        index_module.delete_index_records(["oai:test:withdrawn"], client=client)
 
     assert client.collection.count() == 0
 
 
 def test_record_id_requires_a_stable_identity():
     with pytest.raises(ValueError, match="no OAI identifier or document URL"):
-        ingest._record_id({})
+        index_module._record_id({})
 
-    oai_id = ingest._record_id({"oai_identifier": "oai:test:1"})
-    url_id = ingest._record_id({"url": "https://example.org/paper.pdf"})
+    oai_id = index_module._record_id({"oai_identifier": "oai:test:1"})
+    url_id = index_module._record_id({"url": "https://example.org/paper.pdf"})
     assert oai_id != url_id
-    assert oai_id == ingest._record_id(
+    assert oai_id == index_module._record_id(
         {"oai_identifier": "oai:test:1", "url": "https://example.org/other.pdf"}
     )
 
@@ -2375,7 +2380,7 @@ def test_build_index_rejects_records_without_stable_identity(tmp_path):
     )
 
     with pytest.raises(ValueError, match="no OAI identifier or document URL"):
-        ingest.build_index(
+        index_module.build_index(
             json_path=json_path,
             model=FakeModel(),
             client=FakeClient(),
@@ -2385,12 +2390,12 @@ def test_build_index_rejects_records_without_stable_identity(tmp_path):
 def test_build_index_uses_stable_oai_ids(tmp_path):
     json_path = _write_json(tmp_path, n=2)
     client = FakeClient()
-    ingest.build_index(json_path=json_path, model=FakeModel(), client=client)
+    index_module.build_index(json_path=json_path, model=FakeModel(), client=client)
 
     stored = list(client.collection.records)
     data = json.loads(json_path.read_text(encoding="utf-8"))
     assert stored == [
-        ingest._record_id(item) for item in data
+        index_module._record_id(item) for item in data
     ]
     assert all(record_id.startswith("record_") for record_id in stored)
     assert (
@@ -2416,7 +2421,7 @@ def test_encode_in_chunks_makes_one_call_per_chunk(tmp_path):
     ]
     model = CountingModel()
 
-    vectors = ingest._encode_in_chunks(model, data, chunk_size=2)
+    vectors = index_module._encode_in_chunks(model, data, chunk_size=2)
 
     assert len(vectors) == 5
     assert [len(call) for call in model.calls] == [2, 2, 1]
@@ -2437,13 +2442,13 @@ def test_ingest_lock_refuses_a_second_writer(tmp_path):
     pytest.importorskip("fcntl")
     lock = tmp_path / ".ingest.lock"
 
-    with ingest.ingest_lock(lock):
-        with pytest.raises(ingest.IngestLocked, match="already running"):
-            with ingest.ingest_lock(lock):
+    with locking.ingest_lock(lock):
+        with pytest.raises(locking.IngestLocked, match="already running"):
+            with locking.ingest_lock(lock):
                 pass
 
     # Released: a later run can take the lock again.
-    with ingest.ingest_lock(lock):
+    with locking.ingest_lock(lock):
         pass
 
 
@@ -2459,7 +2464,7 @@ def test_run_summary_appends_to_history(tmp_path, monkeypatch):
         ),
     )
 
-    ingest._write_run_summary(
+    reporting._write_run_summary(
         status="ok",
         stage="harvest",
         started_at="2026-01-01T00:00:00+00:00",
@@ -2467,7 +2472,7 @@ def test_run_summary_appends_to_history(tmp_path, monkeypatch):
         counts={"records": 5, "documents": 3},
         resume_from={"records": 200, "scanned": 800},
     )
-    ingest._write_run_summary(
+    reporting._write_run_summary(
         status="ok",
         stage="index",
         started_at="2026-01-02T00:00:00+00:00",
@@ -2586,7 +2591,7 @@ class FakeQueryCollection:
 
 
 def test_query_demo_uses_similarity_and_dense_rank():
-    results = ingest.query_demo(
+    results = index_module.query_demo(
         "x",
         min_similarity=0.53,
         model=FakeModel(),
@@ -2598,7 +2603,7 @@ def test_query_demo_uses_similarity_and_dense_rank():
 
 
 def test_query_demo_can_be_empty():
-    results = ingest.query_demo(
+    results = index_module.query_demo(
         "x",
         min_similarity=0.95,
         model=FakeModel(),
@@ -2617,7 +2622,7 @@ def test_query_demo_matches_api_ranking():
         r.model_dump() for r in rank_results(raw["metadatas"][0], raw["distances"][0], 0.53)
     ]
     assert (
-        ingest.query_demo(
+        index_module.query_demo(
             "x", min_similarity=0.53, model=FakeModel(), collection=FakeQueryCollection()
         )
         == expected
@@ -2649,7 +2654,7 @@ def _completed(tmp_path, n=3, mutate=None):
     """A finished build: its JSON, its collection, and a client reopened on it."""
     json_path = _write_json(tmp_path, n=n)
     first = CountingClient()
-    ingest.build_index(
+    index_module.build_index(
         json_path=json_path,
         model=FakeModel(),
         client=first,
@@ -2672,7 +2677,7 @@ def test_unchanged_corpus_does_not_encode_or_insert(tmp_path):
     model = CountingModel()
     original_batches = list(collection.batches)
 
-    total = ingest.build_index(json_path=json_path, model=model, client=client)
+    total = index_module.build_index(json_path=json_path, model=model, client=client)
 
     assert total == 3
     assert model.calls == []
@@ -2684,7 +2689,7 @@ def test_up_to_date_logs_one_line(tmp_path, caplog):
     json_path, _, client = _completed(tmp_path, n=3)
 
     with caplog.at_level("INFO"):
-        ingest.build_index(
+        index_module.build_index(
             json_path=json_path, model=CountingModel(), client=client
         )
 
@@ -2700,9 +2705,9 @@ def test_different_hash_rebuilds_the_collection(tmp_path):
     json_path.write_text(json.dumps(data), encoding="utf-8")
 
     model = CountingModel()
-    ingest.build_index(json_path=json_path, model=model, client=client)
+    index_module.build_index(json_path=json_path, model=model, client=client)
 
-    assert client.deleted == ingest.SETTINGS.collection_name
+    assert client.deleted == ingestion_settings.SETTINGS.collection_name
     assert model.calls  # embedded again
     assert [len(b["ids"]) for b in collection.batches[before:]] == [3]
 
@@ -2717,9 +2722,9 @@ def test_matching_hash_with_wrong_count_rebuilds(tmp_path):
     assert collection.count() == 2
 
     model = CountingModel()
-    ingest.build_index(json_path=json_path, model=model, client=client)
+    index_module.build_index(json_path=json_path, model=model, client=client)
 
-    assert client.deleted == ingest.SETTINGS.collection_name
+    assert client.deleted == ingestion_settings.SETTINGS.collection_name
     assert model.calls
     assert collection.batches[before:]
 
@@ -2730,9 +2735,9 @@ def test_missing_corpus_hash_falls_through(tmp_path):
         collection.metadata.pop("corpus_hash")
 
     json_path, _, client = _completed(tmp_path, n=3, mutate=drop_hash)
-    ingest.build_index(json_path=json_path, model=FakeModel(), client=client)
+    index_module.build_index(json_path=json_path, model=FakeModel(), client=client)
 
-    assert client.deleted == ingest.SETTINGS.collection_name
+    assert client.deleted == ingestion_settings.SETTINGS.collection_name
 
 
 def test_collection_without_metadata_falls_through(tmp_path):
@@ -2742,14 +2747,14 @@ def test_collection_without_metadata_falls_through(tmp_path):
     collection.metadata = None
     model = CountingModel()
 
-    total = ingest.build_index(
+    total = index_module.build_index(
         json_path=json_path, model=model, client=client, temp_dir=tmp_path / "temp"
     )
 
     # The fake collection appends instead of replacing, so its row count grows;
     # what matters is that `None` metadata did not raise and was not a match.
     assert total > 0
-    assert client.deleted == ingest.SETTINGS.collection_name
+    assert client.deleted == ingestion_settings.SETTINGS.collection_name
     assert model.calls  # rebuilt instead of taken as up to date
 
 
@@ -2762,7 +2767,7 @@ def test_up_to_date_clears_leftover_resume_state(tmp_path):
     (temp / "index_state.json").write_text("{}", encoding="utf-8")
     (temp / "index_vectors.npy").write_bytes(b"")
 
-    total = ingest.build_index(
+    total = index_module.build_index(
         json_path=json_path, model=FakeModel(), client=client, temp_dir=temp
     )
 
@@ -2788,17 +2793,17 @@ def test_fingerprint_ignores_metadata_that_is_not_embedded(tmp_path):
     def texts(records):
         return [f"{r['title']}. {r['description']}" for r in records]
 
-    assert ingest._corpus_fingerprint(texts(base)) == ingest._corpus_fingerprint(
+    assert index_module._corpus_fingerprint(texts(base)) == index_module._corpus_fingerprint(
         texts(other)
     )
 
 
 def test_fingerprint_tracks_order_and_separators():
     # Two strings that would concatenate to the same bytes must not collide.
-    assert ingest._corpus_fingerprint(["ab", "c"]) != ingest._corpus_fingerprint(
+    assert index_module._corpus_fingerprint(["ab", "c"]) != index_module._corpus_fingerprint(
         ["a", "bc"]
     )
-    assert ingest._corpus_fingerprint(["a", "b"]) != ingest._corpus_fingerprint(
+    assert index_module._corpus_fingerprint(["a", "b"]) != index_module._corpus_fingerprint(
         ["b", "a"]
     )
 
@@ -2841,7 +2846,7 @@ def test_up_to_date_does_not_resolve_a_device(tmp_path, monkeypatch):
 
     monkeypatch.setattr(ingest, "resolve_device", explode)
 
-    assert ingest.build_index(json_path=json_path, client=client) == 3
+    assert index_module.build_index(json_path=json_path, client=client) == 3
 
 
 def test_build_index_loads_the_model_on_the_resolved_device(tmp_path, monkeypatch):
@@ -2864,7 +2869,7 @@ def test_build_index_loads_the_model_on_the_resolved_device(tmp_path, monkeypatc
     )
 
     stats = {}
-    total = ingest.build_index(
+    total = index_module.build_index(
         json_path=json_path,
         client=CountingClient(),
         temp_dir=tmp_path / "temp",
@@ -2888,7 +2893,7 @@ def test_run_summary_records_the_device_it_used(tmp_path, monkeypatch):
         ),
     )
 
-    ingest._write_run_summary(
+    reporting._write_run_summary(
         status="ok",
         stage="index",
         started_at="2026-01-01T00:00:00+00:00",
@@ -2896,7 +2901,7 @@ def test_run_summary_records_the_device_it_used(tmp_path, monkeypatch):
         counts={"documents": 3, "device": "cuda"},
     )
     # A no-op run loaded no model, so it has no device to name.
-    ingest._write_run_summary(
+    reporting._write_run_summary(
         status="ok",
         stage="index",
         started_at="2026-01-02T00:00:00+00:00",
@@ -3000,7 +3005,7 @@ def test_build_index_records_the_device_that_created_the_collection(
     )
 
     client = CountingClient()
-    ingest.build_index(
+    index_module.build_index(
         json_path=json_path, client=client, temp_dir=tmp_path / "temp"
     )
 
@@ -3013,7 +3018,7 @@ def test_build_index_with_a_passed_in_model_omits_build_device(tmp_path):
     json_path = _write_json(tmp_path)
     client = CountingClient()
 
-    total = ingest.build_index(
+    total = index_module.build_index(
         json_path=json_path,
         model=FakeModel(),
         client=client,
@@ -3027,7 +3032,7 @@ def test_build_index_with_a_passed_in_model_omits_build_device(tmp_path):
 def test_upsert_index_reports_the_rows_it_inserted(tmp_path):
     json_path = _write_json(tmp_path, n=2)
     client = FakeClient()
-    ingest.build_index(json_path=json_path, model=FakeModel(), client=client)
+    index_module.build_index(json_path=json_path, model=FakeModel(), client=client)
 
     data = json.loads(json_path.read_text(encoding="utf-8"))
     data.append({
@@ -3042,7 +3047,7 @@ def test_upsert_index_reports_the_rows_it_inserted(tmp_path):
     json_path.write_text(json.dumps(data), encoding="utf-8")
 
     stats = {}
-    ingest.upsert_index(
+    index_module.upsert_index(
         json_path=json_path, model=FakeModel(), client=client, stats=stats
     )
 
@@ -3053,10 +3058,10 @@ def test_upsert_index_reports_the_rows_it_inserted(tmp_path):
 def test_upsert_index_unchanged_corpus_reports_nothing_added(tmp_path):
     json_path = _write_json(tmp_path, n=2)
     client = FakeClient()
-    ingest.build_index(json_path=json_path, model=FakeModel(), client=client)
+    index_module.build_index(json_path=json_path, model=FakeModel(), client=client)
 
     stats = {}
-    ingest.upsert_index(
+    index_module.upsert_index(
         json_path=json_path, model=FakeModel(), client=client, stats=stats
     )
 
@@ -3067,14 +3072,14 @@ def test_upsert_index_unchanged_corpus_reports_nothing_added(tmp_path):
 def test_upsert_index_metadata_only_change_reports_nothing_added(tmp_path):
     json_path = _write_json(tmp_path, n=1)
     client = FakeClient()
-    ingest.build_index(json_path=json_path, model=FakeModel(), client=client)
+    index_module.build_index(json_path=json_path, model=FakeModel(), client=client)
 
     data = json.loads(json_path.read_text(encoding="utf-8"))
     data[0]["creators"] = ["Author Baru"]
     json_path.write_text(json.dumps(data), encoding="utf-8")
 
     stats = {}
-    ingest.upsert_index(
+    index_module.upsert_index(
         json_path=json_path, model=FakeModel(), client=client, stats=stats
     )
 
