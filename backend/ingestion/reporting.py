@@ -198,6 +198,31 @@ def mark_run_failed(*, started_at: str, stage: str, error: str) -> None:
     })
 
 
+@contextmanager
+def preserve_failed_run_marker(
+    *, started_at: str, stage: Callable[[], str]
+) -> Iterator[None]:
+    """Persist a caught failure before the caller releases the ingestion lock."""
+    try:
+        yield
+    except Exception as error:
+        try:
+            mark_run_failed(
+                started_at=started_at,
+                stage=stage(),
+                error="{}: {}".format(type(error).__name__, error),
+            )
+        except OSError as marker_error:
+            logging.getLogger("aisen.ingest").error(
+                "INGEST RUN MARKER WRITE FAILED",
+                extra={
+                    "event": "ingest_run_marker_write_failed",
+                    "extra_data": {"error": str(marker_error)},
+                },
+            )
+        raise
+
+
 def finish_run() -> None:
     _run_marker_path().unlink(missing_ok=True)
 
