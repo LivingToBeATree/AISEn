@@ -20,7 +20,9 @@ def make_record(
     data: dict | None = None,
     **extra,
 ) -> logging.LogRecord:
-    record = logging.LogRecord(name, level, __file__, 1, message, (), None)
+    record = logging.LogRecord(
+        name, level, __file__, 1, message, (), None, func="make_record"
+    )
     record.created = 1_796_284_800.123
     if data is not None:
         record.extra_data = data
