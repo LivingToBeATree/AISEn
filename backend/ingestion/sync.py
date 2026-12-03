@@ -302,15 +302,16 @@ def incremental_harvest(
     dropped: dict[str, int] = {"deleted": 0, "unsuitable": 0, "duplicate": 0}
     progress = ProgressReporter("sync", total=None, message="incremental harvest progress")
 
+    def progress_snapshot() -> tuple[int, dict[str, object]]:
+        return records_seen, {
+            "kept": max(0, records_seen - sum(dropped.values())),
+            "dropped": dropped.copy(),
+            "dropped_total": sum(dropped.values()),
+        }
+
     def report_progress() -> None:
-        progress.report(
-            records_seen,
-            extra={
-                "kept": max(0, records_seen - sum(dropped.values())),
-                "dropped": dropped.copy(),
-                "dropped_total": sum(dropped.values()),
-            },
-        )
+        done, extra = progress_snapshot()
+        progress.report(done, extra=extra)
 
     def blocked(reason: str, message: str, identifier: str | None = None) -> OAIRecordError:
         dropped[reason] = dropped.get(reason, 0) + 1
@@ -326,6 +327,7 @@ def incremental_harvest(
             "until": until,
         }
     )
+    records = progress.iterate(records, progress_snapshot)
 
     try:
         for record in records:
@@ -416,6 +418,8 @@ def incremental_harvest(
                 ) from error
     except NoRecordsMatch:
         log.info("incremental harvest found no matching OAI records")
+    finally:
+        records.close()
 
     merged, added, removed_count = _merge_oai_changes(existing_items, changes)
     deleted_identifiers: list[str] = []
