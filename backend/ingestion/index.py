@@ -313,19 +313,24 @@ def _encode_in_chunks(
         message="embedding progress",
     )
 
-    for start in range(0, len(documents), size):
-        chunk = list(documents[start : start + size])
-        vectors.extend(
-            model.encode(
+    done = progress_offset
+
+    def progress_snapshot() -> tuple[int, dict[str, object]]:
+        return done, {"phase": "encode"}
+
+    with progress.heartbeat(progress_snapshot):
+        for start in range(0, len(documents), size):
+            chunk = list(documents[start : start + size])
+            encoded = model.encode(
                 chunk,
                 batch_size=s.embed_batch_size,
                 show_progress_bar=False,
             ).tolist()
-        )
-        if cache_path is not None:
-            _append_vectors(cache_path, vectors[len(vectors) - len(chunk) :])
-        done = progress_offset + len(vectors)
-        progress.report(done, extra={"phase": "encode"})
+            vectors.extend(encoded)
+            if cache_path is not None:
+                _append_vectors(cache_path, encoded)
+            done = progress_offset + len(vectors)
+            progress.report(done, extra={"phase": "encode"})
 
     return vectors
 
@@ -622,16 +627,22 @@ def build_index(
         "index", total=document_count, start_done=len(stored),
         message="index storage progress",
     )
-    for start in range(0, len(todo), batch_size):
-        window = todo[start : start + batch_size]
-        collection.add(
-            ids=[ids[index] for index in window],
-            embeddings=[embeddings[index] for index in window],
-            metadatas=[metadatas[index] for index in window],
-            documents=[documents[index] for index in window],
-        )
-        store_done = len(stored) + start + len(window)
-        store_progress.report(store_done, extra={"phase": "storage"})
+    store_done = len(stored)
+
+    def store_snapshot() -> tuple[int, dict[str, object]]:
+        return store_done, {"phase": "storage"}
+
+    with store_progress.heartbeat(store_snapshot):
+        for start in range(0, len(todo), batch_size):
+            window = todo[start : start + batch_size]
+            collection.add(
+                ids=[ids[index] for index in window],
+                embeddings=[embeddings[index] for index in window],
+                metadatas=[metadatas[index] for index in window],
+                documents=[documents[index] for index in window],
+            )
+            store_done = len(stored) + start + len(window)
+            store_progress.report(store_done, extra={"phase": "storage"})
 
     total = collection.count()
     # The corpus is in the collection now: the cache and the marker have done
@@ -782,17 +793,24 @@ def upsert_index(
         upsert_progress = ProgressReporter(
             "upsert", total=len(changed), message="upsert vector progress"
         )
-        for start in range(0, len(changed), batch_size):
-            window = changed[start : start + batch_size]
-            collection.upsert(
-                ids=[record_id for record_id, _, _ in window],
-                embeddings=vectors[start : start + len(window)],
-                metadatas=[metadata for _, _, metadata in window],
-                documents=[document for _, document, _ in window],
-            )
-            upsert_progress.report(
-                start + len(window), extra={"phase": "vector_upsert"}
-            )
+        upsert_done = 0
+
+        def upsert_snapshot() -> tuple[int, dict[str, object]]:
+            return upsert_done, {"phase": "vector_upsert"}
+
+        with upsert_progress.heartbeat(upsert_snapshot):
+            for start in range(0, len(changed), batch_size):
+                window = changed[start : start + batch_size]
+                collection.upsert(
+                    ids=[record_id for record_id, _, _ in window],
+                    embeddings=vectors[start : start + len(window)],
+                    metadatas=[metadata for _, _, metadata in window],
+                    documents=[document for _, document, _ in window],
+                )
+                upsert_done = start + len(window)
+                upsert_progress.report(
+                    upsert_done, extra={"phase": "vector_upsert"}
+                )
 
     # Keep the full-index fast path accurate after an incremental update.
     # This is written only after every metadata/vector operation has succeeded.
