@@ -52,7 +52,7 @@ DEFAULT_MIN_DESCRIPTION_CHARS = 50
 DEFAULT_TEMP_DIR = "data/temp"
 
 # Minimum wall-clock seconds between progress lines for long-running loops.
-DEFAULT_PROGRESS_EVERY = 30
+DEFAULT_PROGRESS_EVERY = 5
 DEFAULT_EMBED_CHUNK_SIZE = 5000
 
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")

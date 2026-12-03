@@ -22,6 +22,7 @@ def test_defaults_match_previous_constants():
     assert (s.insert_batch_size, s.embed_batch_size) == (1000, 64)
     assert s.min_description_chars == 50
     assert s.embed_device == "auto"
+    assert s.progress_every == 5
     # Empty on purpose: a host run inherits the machine's zone. Docker supplies
     # Asia/Jakarta in the Compose files.
     assert s.timezone == ""

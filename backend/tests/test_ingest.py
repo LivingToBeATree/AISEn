@@ -3518,3 +3518,136 @@ def test_harvest_resume_reconciles_journal_written_ahead_of_checkpoint(tmp_path,
     assert data["dropped"] == {"duplicate": 2}
     assert data["dropped_total"] == 2
     assert data["scanned"] == data["kept"] + data["dropped_total"]
+
+
+
+def test_journal_read_accounts_for_malformed_invalid_and_duplicate_records(
+    tmp_path, caplog
+):
+    journal_path = tmp_path / "harvest.jsonl"
+    first = {"_identifier": "oai:test:one", "title": "First"}
+    duplicate = {"_identifier": "oai:test:one", "title": "Duplicate"}
+    journal_path.write_text(
+        chr(10).join([
+            json.dumps(first),
+            json.dumps(duplicate),
+            "{malformed",
+            "null",
+            "",
+        ]),
+        encoding="utf-8",
+    )
+
+    with caplog.at_level("INFO"):
+        items, seen = journal._read_journal(journal_path)
+
+    complete = next(
+        record for record in caplog.records
+        if record.getMessage() == "journal read complete"
+    )
+    data = complete.extra_data
+    assert len(items) == 1
+    assert seen == {"oai:test:one"}
+    assert data["scanned"] == 4
+    assert data["kept"] == 1
+    assert data["dropped"] == {
+        "duplicate": 1,
+        "malformed_json": 1,
+        "invalid_entry": 1,
+    }
+    assert data["dropped_total"] == 3
+    assert data["scanned"] == data["kept"] + data["dropped_total"]
+
+
+def test_journal_rebuild_accounts_for_invalid_missing_and_duplicate_records(
+    tmp_path, caplog
+):
+    output = tmp_path / "documents.json"
+    journal_path = tmp_path / "harvest.jsonl"
+    valid = _corpus_item("First", "oai:test:one")
+    duplicate = _corpus_item("Duplicate", "oai:test:one")
+    output.write_text(
+        json.dumps([valid, {"title": "No OAI ID"}, "not a record", duplicate]),
+        encoding="utf-8",
+    )
+
+    with caplog.at_level("INFO"):
+        written, discarded, readable = harvest_module._rebuild_journal_from_corpus(
+            output, journal_path
+        )
+
+    complete = next(
+        record for record in caplog.records
+        if record.getMessage() == "harvest journal rebuild complete"
+    )
+    data = complete.extra_data
+    assert readable is True
+    assert written == 1
+    assert discarded == 0
+    assert data["scanned"] == 4
+    assert data["kept"] == 1
+    assert data["dropped"] == {
+        "missing_identifier": 1,
+        "invalid_entry": 1,
+        "duplicate": 1,
+    }
+    assert data["dropped_total"] == 3
+    assert data["scanned"] == data["kept"] + data["dropped_total"]
+    rebuilt, _ = journal._read_journal(journal_path)
+    assert len(rebuilt) == 1
+    assert rebuilt[0]["oai_identifier"] == "oai:test:one"
+
+
+def test_unreadable_corpus_accounts_for_every_discarded_journal_record(
+    tmp_path, caplog
+):
+    output = tmp_path / "documents.json"
+    journal_path = tmp_path / "harvest.jsonl"
+    existing = {"_identifier": "oai:test:one", "title": "Existing"}
+    journal_path.write_text(
+        json.dumps(existing) + chr(10) + "{malformed" + chr(10),
+        encoding="utf-8",
+    )
+    output.write_text("{not-json", encoding="utf-8")
+
+    with caplog.at_level("WARNING"):
+        written, discarded, readable = harvest_module._rebuild_journal_from_corpus(
+            output, journal_path
+        )
+
+    warning = next(
+        record for record in caplog.records
+        if record.getMessage() == "harvest journal discarded, corpus unreadable"
+    )
+    data = warning.extra_data
+    assert readable is False
+    assert written == 0
+    assert discarded == 1
+    assert data["scanned"] == 2
+    assert data["kept"] == 0
+    assert data["dropped"] == {
+        "corpus_unreadable": 1,
+        "malformed_json": 1,
+    }
+    assert data["dropped_total"] == 2
+    assert data["scanned"] == data["kept"] + data["dropped_total"]
+    assert journal_path.read_text(encoding="utf-8") == ""
+
+
+def test_progress_reporter_emits_recurring_wall_clock_updates(monkeypatch, caplog):
+    ticks = iter([0.0, 4.9, 5.0, 9.9, 10.0])
+    monkeypatch.setattr(reporting.time, "monotonic", lambda: next(ticks))
+    progress = reporting.ProgressReporter("test", total=10, interval_s=5)
+
+    with caplog.at_level("INFO"):
+        assert progress.report(1) is False
+        assert progress.report(2) is True
+        assert progress.report(3) is False
+        assert progress.report(4) is True
+
+    lines = [
+        record for record in caplog.records
+        if record.getMessage() == "test progress"
+    ]
+    assert len(lines) == 2
+    assert [record.extra_data["done"] for record in lines] == [2, 4]

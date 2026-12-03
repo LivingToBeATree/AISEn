@@ -2,7 +2,7 @@
 
 Progress convention for long-running work:
 - **R1:** Emit recurring progress while long-running loops work, on a wall-clock
-  cadence (30 seconds by default), not only after N accepted items. Check the
+  cadence (5 seconds by default), not only after N accepted items. Check the
   cadence on rejected, deleted, unchanged, and accepted records so quiet or
   zero-acceptance workloads remain visibly alive.
 - **R2:** When a total is known, progress uses the shared fields `stage`,

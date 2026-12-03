@@ -162,16 +162,10 @@ _OAI_NS = "{http://www.openarchives.org/OAI/2.0/}"
 def _rebuild_journal_from_corpus(out: Path, journal: Path) -> tuple[int, int, bool]:
     """Replace the journal with the corpus `documents.json` already holds.
 
-    The corpus is the last committed state, so rebuilding from it drops any
-    record a sync withdrew and restores any it updated. A missing or unreadable
-    corpus is not a reason to stop: the harvest re-creates the output anyway,
-    and silently keeping the stale journal would be the worse outcome.
-
-    Returns `(records_written, records_dropped, corpus_was_readable)`. The
-    counts let the caller say whether it acted and how much went away; the flag
-    separates "rebuilt from a real corpus" from the destructive case, where the
-    corpus could not be read and every record the journal held was thrown away
-    for nothing. The outcome is identical either way, so only the log differs.
+    Every corpus row is classified as kept or dropped before the journal is
+    replaced. If the corpus is unreadable, every previously readable journal
+    record is also attributed to `corpus_unreadable` rather than disappearing.
+    Returns `(records_written, records_dropped_from_old_journal, readable)`.
     """
     try:
         items = json.loads(out.read_text(encoding="utf-8"))
@@ -182,14 +176,34 @@ def _rebuild_journal_from_corpus(out: Path, journal: Path) -> tuple[int, int, bo
     readable = items is not None
     if items is None:
         items = []
+
     known: list[dict] = []
+    seen: set[str] = set()
+    dropped: dict[str, int] = {}
     filter_progress = ProgressReporter(
         "harvest", total=len(items), message="harvest journal filter progress"
     )
     for position, item in enumerate(items, start=1):
-        if isinstance(item, dict) and str(item.get("oai_identifier") or "").strip():
-            known.append(item)
-        filter_progress.report(position, extra={"records_kept": len(known)})
+        if not isinstance(item, dict):
+            dropped["invalid_entry"] = dropped.get("invalid_entry", 0) + 1
+        else:
+            identifier = str(item.get("oai_identifier") or "").strip()
+            if not identifier:
+                dropped["missing_identifier"] = dropped.get("missing_identifier", 0) + 1
+            elif identifier in seen:
+                dropped["duplicate"] = dropped.get("duplicate", 0) + 1
+            else:
+                seen.add(identifier)
+                known.append(item)
+        filter_progress.report(
+            position,
+            extra={
+                "kept": len(known),
+                "dropped": dropped.copy(),
+                "dropped_total": sum(dropped.values()),
+            },
+        )
+
     lines = []
     write_progress = ProgressReporter(
         "harvest", total=len(known), message="harvest journal rebuild progress"
@@ -198,11 +212,48 @@ def _rebuild_journal_from_corpus(out: Path, journal: Path) -> tuple[int, int, bo
         payload = dict(item)
         payload["_identifier"] = str(item["oai_identifier"]).strip()
         lines.append(json.dumps(payload, ensure_ascii=False))
-        write_progress.report(position, extra={"records_written": position})
-    existing, _ = _read_journal(journal)
-    dropped = len(existing) if not readable else 0
-    _write(journal, "".join(line + "\n" for line in lines))
-    return len(known), dropped, readable
+        write_progress.report(
+            position, extra={"kept": position, "records_written": position}
+        )
+
+    previous_journal_stats: dict = {}
+    existing, _ = _read_journal(journal, stats=previous_journal_stats)
+    records_dropped_from_old_journal = len(existing)
+    _write(journal, "".join(line + chr(10) for line in lines))
+
+    if readable:
+        log.info(
+            "harvest journal rebuild complete",
+            extra={"extra_data": {
+                "stage": "harvest_journal_rebuild",
+                "scanned": len(items),
+                "kept": len(known),
+                "dropped": dropped,
+                "dropped_total": sum(dropped.values()),
+                "source_readable": True,
+            }},
+        )
+    else:
+        # The corpus could not be read, so all valid rows from the old journal
+        # are discarded too. Combine them with any malformed/duplicate journal
+        # lines so the discarded journal's counts still reconcile exactly.
+        discarded = dict(previous_journal_stats.get("dropped") or {})
+        if existing:
+            discarded["corpus_unreadable"] = len(existing)
+        log.warning(
+            "harvest journal discarded, corpus unreadable",
+            extra={"extra_data": {
+                "stage": "harvest_journal_rebuild",
+                "reason": "oai_sync_pending.json",
+                "scanned": int(previous_journal_stats.get("scanned") or 0),
+                "kept": 0,
+                "dropped": discarded,
+                "dropped_total": sum(discarded.values()),
+                "source_readable": False,
+            }},
+        )
+
+    return len(known), records_dropped_from_old_journal if not readable else 0, readable
 
 
 def _page_cursor(stream) -> str | None:
@@ -287,7 +338,13 @@ def harvest(
         if discarded:
             log.info(
                 "harvest journal discarded",
-                extra={"extra_data": {"records": len(discarded)}},
+                extra={"extra_data": {
+                    "stage": "harvest_journal_reset",
+                    "scanned": len(discarded),
+                    "kept": 0,
+                    "dropped": {"fresh_reset": len(discarded)},
+                    "dropped_total": len(discarded),
+                }},
             )
 
     # A sync that died between its journal rewrite and its documents.json write
@@ -297,26 +354,7 @@ def harvest(
     # journal disagree only past the window sync already scanned, so re-fetching
     # from the top would be wasted work.
     if not fresh and sync_pending_path(temp_dir).exists():
-        rebuilt, dropped, corpus_readable = _rebuild_journal_from_corpus(out, journal)
-        if not corpus_readable:
-            # Same outcome as a normal rebuild, but every record the journal
-            # held is gone and nothing was put back. Only the log can tell an
-            # operator this differed from a genuine rebuild.
-            log.warning(
-                "harvest journal discarded, corpus unreadable",
-                extra={"extra_data": {
-                    "reason": "oai_sync_pending.json",
-                    "records": dropped,
-                }},
-            )
-        elif rebuilt:
-            log.info(
-                "harvest journal rebuilt from corpus",
-                extra={"extra_data": {
-                    "reason": "oai_sync_pending.json",
-                    "records": rebuilt,
-                }},
-            )
+        _rebuild_journal_from_corpus(out, journal)
 
     items, seen = _read_journal(journal)
     state = _load_harvest_state(state_path) or {}

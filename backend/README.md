@@ -296,7 +296,7 @@ need. `.env.example` is the full inventory with the reasoning for each value.
 | `INGEST_JSON_PATH` | `data/documents.json` | Harvest output |
 | `INSERT_BATCH_SIZE` | `1000` | Records per ChromaDB insert (cap ≈ 5,461) |
 | `EMBED_BATCH_SIZE` | `64` | Documents per embedding batch |
-| `PROGRESS_EVERY` | `250` | Log a harvest progress line every N valid records |
+| `PROGRESS_EVERY` | `5` | Minimum seconds between progress lines in long-running loops |
 | `EMBED_CHUNK_SIZE` | `5000` | Encode and log in chunks of N documents |
 | `MIN_DESCRIPTION_CHARS` | `50` | Harvest filter: skip shorter abstracts |
 | `TEMP_DIR` | `data/temp` | Resume state (harvest journal + cursor, index phase + vector cache) and the ingest lock |
@@ -454,7 +454,7 @@ Long-running work announces itself, so a silent process is never mistaken for a
 hang:
 
 - **Ingestion progress.** Long-running harvest, sync, journal, index, embedding,
-  and upsert loops emit a heartbeat every `PROGRESS_EVERY` seconds (30 by
+  and upsert loops emit a heartbeat every `PROGRESS_EVERY` seconds (5 by
   default), including when records are rejected, deleted, duplicated, or
   unchanged. When a total is known, progress uses the same structured fields
   everywhere: `stage`, `done`, `total`, `percent`, `rate_per_s`, and
