@@ -123,7 +123,9 @@ def _read_journal(
                 else:
                     raw_identifier = entry.pop("_identifier", None)
                     identifier = str(
-                        raw_identifier or entry.get("oai_identifier") or ""
+                        raw_identifier
+                        or entry.get("oai_identifier")
+                        or (f"url:{entry.get('url')}" if entry.get("url") else "")
                     ).strip()
                     if not identifier:
                         dropped["missing_identity"] = dropped.get("missing_identity", 0) + 1
