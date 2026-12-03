@@ -45,9 +45,11 @@ def test_json_uses_explicit_event_name():
     assert payload["event"] == "harvest_progress"
 
 
-def test_json_derives_event_name_when_not_supplied():
-    payload = json.loads(JsonFormatter().format(make_record("Harvest: 50% complete!")))
-    assert payload["event"] == "harvest_50_complete"
+def test_json_uses_stable_fallback_event_when_not_supplied():
+    first = json.loads(JsonFormatter().format(make_record("Harvest: 50% complete!")))
+    second = json.loads(JsonFormatter().format(make_record("Harvest finished")))
+    assert first["event"] == "ingest_info"
+    assert second["event"] == first["event"]
 
 
 def test_json_keeps_call_site_data_nested_and_typed():
