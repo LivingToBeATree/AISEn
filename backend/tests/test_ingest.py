@@ -3825,3 +3825,46 @@ def test_url_fallback_identity_survives_journal_round_trip(tmp_path):
     assert len(restored) == 1
     assert restored[0]["oai_identifier"] == ""
     assert seen == {"url:http://x/only.pdf"}
+
+
+def test_sync_initial_oai_requests_have_heartbeats(tmp_path, monkeypatch):
+    import dataclasses
+    import logging
+    from threading import Event
+    monkeypatch.setattr(
+        ingestion_settings, "_current",
+        dataclasses.replace(ingestion_settings.get(), progress_every=0.1),
+    )
+    identify_seen = Event()
+    list_records_seen = Event()
+    class Handler(logging.Handler):
+        def emit(self, record):
+            if record.getMessage() == "OAI Identify request progress":
+                identify_seen.set()
+            elif record.getMessage() == "incremental harvest progress":
+                list_records_seen.set()
+    class BlockingClient(FakeSyncClient):
+        def Identify(self):
+            assert identify_seen.wait(timeout=1), "Identify request had no heartbeat"
+            return self.identify
+        def ListRecords(self, **params):
+            assert list_records_seen.wait(timeout=1), "ListRecords request had no heartbeat"
+            self.request = params
+            return iter(self.records)
+    output = _write_existing_documents(tmp_path / "documents.json", [{
+        "title": "Baseline", "creators": [], "description": "abstract",
+        "url": "http://x/base.pdf", "date": "2024",
+        "oai_identifier": "oai:test:base", "oai_datestamp": "2026-11-20",
+    }])
+    handler = Handler()
+    logger = logging.getLogger("aisen.ingest")
+    logger.addHandler(handler)
+    try:
+        client = BlockingClient([])
+        sync_module.incremental_harvest(
+            output=output, temp_dir=tmp_path / "temp",
+            now=datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc),
+            sickle_client=client,
+        )
+    finally:
+        logger.removeHandler(handler)
