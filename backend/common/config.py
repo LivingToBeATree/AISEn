@@ -29,9 +29,9 @@ DEFAULT_SUMMARY_TOP_K = 5
 DEFAULT_LLM_TIMEOUT_SECONDS = 15.0
 DEFAULT_LOG_LEVEL = "INFO"
 DEFAULT_LOG_FORMAT = "text"
-# Log stamps are local time (`time.localtime`), which inside a container is
-# whatever its TZ says. Empty means "don't touch it": a host run keeps the
-# machine's zone, and Docker supplies a value (see docker-compose.yml).
+# TZ supplies the local clock for consumers such as service/watch.py. The
+# common.log formatter deliberately emits UTC timestamps regardless of TZ.
+# Empty leaves the host's local zone unchanged; Compose supplies Asia/Jakarta.
 DEFAULT_TIMEZONE = ""
 DEFAULT_LOG_FILE = ""
 DEFAULT_THRESHOLD_MIN = 0.1
