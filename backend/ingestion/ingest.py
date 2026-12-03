@@ -38,7 +38,10 @@ from .harvest import OAIRecordError, _resume_snapshot, harvest
 from .index import build_index, delete_index_records, query_demo, upsert_index
 from .journal import _atomic_write
 from .locking import IngestLocked, ingest_lock
-from .reporting import (\n    _utc_now, _format_duration, _write_run_summary,\n    begin_run, set_run_stage, mark_run_failed, finish_run,\n)
+from .reporting import (
+    _utc_now, _format_duration, _write_run_summary,
+    begin_run, set_run_stage, mark_run_failed, finish_run,
+)
 from .sync import incremental_harvest
 from .sync_state import (
     _validate_sync_paths, _write_sync_failure, _clear_sync_failure,
