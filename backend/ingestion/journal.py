@@ -129,7 +129,11 @@ def _read_journal(
                         dropped["duplicate"] = dropped.get("duplicate", 0) + 1
                     else:
                         if identifier:
-                            entry.setdefault("oai_identifier", identifier)
+                            # URL fallback identities are journal deduplication
+                            # keys, not OAI identifiers. Preserve the empty OAI
+                            # field so the index continues to use its URL fallback.
+                            if not identifier.startswith("url:"):
+                                entry.setdefault("oai_identifier", identifier)
                             seen.add(identifier)
                         items.append(entry)
 

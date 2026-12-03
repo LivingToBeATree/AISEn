@@ -3816,3 +3816,12 @@ def test_harvest_initial_sickle_request_has_heartbeat(tmp_path, monkeypatch, cap
             harvest_into(tmp_path, target=1, progress_every=0.1)
     finally:
         logger.removeHandler(handler)
+
+
+def test_url_fallback_identity_survives_journal_round_trip(tmp_path):
+    record = FakeRecord(make_metadata("URL-only", "a" * 60, url="http://x/only.pdf"))
+    items = harvest_into(tmp_path, target=1, records=[record])
+    restored, seen = journal._read_journal(paths.harvest_paths(tmp_path / "temp")["journal"])
+    assert len(restored) == 1
+    assert restored[0]["oai_identifier"] == ""
+    assert seen == {"url:http://x/only.pdf"}
