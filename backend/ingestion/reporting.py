@@ -139,6 +139,72 @@ def _format_duration(seconds: float) -> str:
     return f"{secs}s"
 
 
+
+def _run_marker_path() -> Path:
+    return Path(settings.get().ingest_json_path).parent / "ingest_in_progress.json"
+
+
+def _write_run_marker(payload: dict) -> None:
+    """Durably record the active run so a later process can detect hard kills."""
+    path = _run_marker_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    with temporary.open("w", encoding="utf-8") as handle:
+        json.dump(payload, handle, ensure_ascii=False)
+        handle.write("\\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary, path)
+
+
+def begin_run(*, started_at: str, stage: str) -> None:
+    """Warn about an earlier run that never reached its completion marker."""
+    path = _run_marker_path()
+    try:
+        previous = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        previous = None
+    if isinstance(previous, dict):
+        log = logging.getLogger("aisen.ingest")
+        log.warning(
+            "previous ingestion run did not complete",
+            extra={"event": "ingest_previous_run_incomplete", "extra_data": {
+                "previous_started_at": previous.get("started_at"),
+                "previous_stage": previous.get("stage", "unknown"),
+                "previous_status": previous.get("status", "running"),
+            }},
+        )
+    _write_run_marker({"status": "running", "started_at": started_at, "stage": stage})
+
+
+def set_run_stage(*, started_at: str, stage: str) -> None:
+    _write_run_marker({"status": "running", "started_at": started_at, "stage": stage})
+
+
+def mark_run_failed(*, started_at: str, stage: str, error: str) -> None:
+    _write_run_marker({
+        "status": "failed", "started_at": started_at, "stage": stage, "error": error,
+    })
+
+
+def finish_run() -> None:
+    _run_marker_path().unlink(missing_ok=True)
+
+
+def _last_corpus_hash(path: Path) -> str | None:
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        try:
+            value = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(value, dict) and value.get("corpus_hash"):
+            return str(value["corpus_hash"])
+    return None
+
 def _write_run_summary(
     *,
     status: str,
@@ -165,8 +231,16 @@ def _write_run_summary(
     """
     s = settings.get()
     path = Path(s.ingest_json_path).parent / "history.json"
+    previous_corpus_hash = _last_corpus_hash(path)
+    corpus_hash = counts.get("corpus_hash")
     payload = {
         "status": status,
+        "corpus_hash": corpus_hash,
+        "previous_corpus_hash": previous_corpus_hash,
+        "corpus_changed": (
+            None if corpus_hash is None or previous_corpus_hash is None
+            else corpus_hash != previous_corpus_hash
+        ),
         "stage": stage,
         "started_at": started_at,
         "finished_at": _utc_now(),
