@@ -354,6 +354,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 if "device" in upsert_stats:
                     counts["device"] = upsert_stats["device"]
+                counts["corpus_hash"] = upsert_stats.get("corpus_hash")
                 log.info(
                     "stage complete",
                     extra={"extra_data": {
