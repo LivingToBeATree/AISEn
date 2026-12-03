@@ -437,12 +437,19 @@ def build_index(
     prepare_progress = ProgressReporter(
         "index", total=len(data), message="index preparation progress"
     )
-    for idx, item in enumerate(data, start=1):
-        document, metadata = _index_payload(item)
-        documents.append(document)
-        metadatas.append(metadata)
-        ids.append(_record_id(item))
-        prepare_progress.report(idx, extra={"phase": "prepare"})
+    prepare_done = 0
+
+    def prepare_snapshot() -> tuple[int, dict[str, object]]:
+        return prepare_done, {"phase": "prepare"}
+
+    with prepare_progress.heartbeat(prepare_snapshot):
+        for idx, item in enumerate(data, start=1):
+            document, metadata = _index_payload(item)
+            documents.append(document)
+            metadatas.append(metadata)
+            ids.append(_record_id(item))
+            prepare_done = idx
+            prepare_progress.report(idx, extra={"phase": "prepare"})
 
     if len(set(ids)) != len(ids):
         raise ValueError(
@@ -456,6 +463,8 @@ def build_index(
         f"{record_id}:{metadata['record_hash']}"
         for record_id, metadata in zip(ids, metadatas)
     ], stage="index")
+    if stats is not None:
+        stats["corpus_hash"] = fingerprint
 
     previous = None if fresh else _load_index_state(state_path)
     if fresh:
@@ -714,22 +723,31 @@ def upsert_index(
     prepare_progress = ProgressReporter(
         "upsert", total=len(data), message="upsert preparation progress"
     )
-    for position, item in enumerate(data, start=1):
-        document, metadata = _index_payload(item)
-        record_id = _record_id(item)
-        if record_id in seen:
-            raise ValueError(
-                "Harvest contains duplicate stable record identifiers; "
-                "refusing to upsert ambiguous OAI records."
-            )
-        seen.add(record_id)
-        prepared.append((record_id, document, metadata))
-        prepare_progress.report(position, extra={"phase": "prepare"})
+    prepare_done = 0
+
+    def prepare_snapshot() -> tuple[int, dict[str, object]]:
+        return prepare_done, {"phase": "prepare"}
+
+    with prepare_progress.heartbeat(prepare_snapshot):
+        for position, item in enumerate(data, start=1):
+            document, metadata = _index_payload(item)
+            record_id = _record_id(item)
+            if record_id in seen:
+                raise ValueError(
+                    "Harvest contains duplicate stable record identifiers; "
+                    "refusing to upsert ambiguous OAI records."
+                )
+            seen.add(record_id)
+            prepared.append((record_id, document, metadata))
+            prepare_done = position
+            prepare_progress.report(position, extra={"phase": "prepare"})
 
     corpus_fingerprint = _corpus_fingerprint([
         f"{record_id}:{metadata['record_hash']}"
         for record_id, _, metadata in prepared
     ], stage="upsert")
+    if stats is not None:
+        stats["corpus_hash"] = corpus_fingerprint
 
     changed: list[tuple[str, str, dict]] = []
     metadata_only: list[tuple[str, dict]] = []
