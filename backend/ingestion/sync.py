@@ -198,7 +198,13 @@ def incremental_harvest(
     from sickle.oaiexceptions import NoRecordsMatch
 
     client = sickle_client or Sickle(endpoint)
-    identify = client.Identify()
+    identify_progress = ProgressReporter(
+        "sync", total=None, message="OAI Identify request progress"
+    )
+    with identify_progress.heartbeat(
+        lambda: (0, {"request": "Identify"})
+    ):
+        identify = client.Identify()
     granularity = str(getattr(identify, "granularity", "") or "")
     earliest = str(getattr(identify, "earliestDatestamp", "") or "")
     if granularity not in {OAI_DAY_GRANULARITY, OAI_SECOND_GRANULARITY}:
@@ -320,13 +326,18 @@ def incremental_harvest(
             identifier=identifier, reason=reason,
         )
 
-    records = client.ListRecords(
-        **{
-            "metadataPrefix": "oai_dc",
-            "from": from_stamp,
-            "until": until,
-        }
-    )
+    # Sickle constructs the first response eagerly in ListRecords(); start
+    # the heartbeat before calling it, not only around subsequent next().
+    with progress.heartbeat(
+        lambda: (records_seen, {**progress_snapshot()[1], "request": "ListRecords"})
+    ):
+        records = client.ListRecords(
+            **{
+                "metadataPrefix": "oai_dc",
+                "from": from_stamp,
+                "until": until,
+            }
+        )
     records = progress.iterate(records, progress_snapshot)
 
     try:

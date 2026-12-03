@@ -445,7 +445,7 @@ def harvest(
             "harvest resume",
             extra={"event": "resume", "extra_data": {
                 "stage": "harvest", "done": resumed_at, "total": target,
-                "percent": 100.0 * resumed_at / target if target else None,
+                "percent": min(100.0, 100.0 * resumed_at / target) if target else None,
                 "rate_per_s": None, "eta_s": None, "reused": resumed_at,
                 "token": token or "-",
             }},
@@ -477,7 +477,13 @@ def harvest(
         return items
 
     journal.parent.mkdir(parents=True, exist_ok=True)
-    stream = records if records is not None else _default_records(endpoint, token)
+    if records is not None:
+        stream = records
+    else:
+        # Sickle 0.7.0 performs the first HTTP request inside ListRecords(),
+        # before the returned iterator can be wrapped by progress.iterate().
+        with progress.heartbeat(progress_snapshot):
+            stream = _default_records(endpoint, token)
 
     from sickle.oaiexceptions import NoRecordsMatch
 
@@ -565,6 +571,7 @@ def harvest(
                     dropped["unsuitable"] = dropped.get("unsuitable", 0) + 1
                     report_progress()
                     continue
+                identifier = identifier.strip()
                 item = record_to_item(
                     metadata,
                     oai_identifier=identifier,
@@ -583,16 +590,26 @@ def harvest(
                 report_progress()
                 continue
 
-            if identifier and identifier in seen:
+            # The index uses the OAI identifier when present and the document
+            # URL otherwise. Reject records without either identity here so
+            # harvest counts only records that can actually be indexed.
+            effective_identity = identifier or (
+                "url:" + str(item.get("url") or "").strip()
+                if str(item.get("url") or "").strip() else ""
+            )
+            if not effective_identity:
+                dropped["missing_identity"] = dropped.get("missing_identity", 0) + 1
+                report_progress()
+                continue
+
+            if effective_identity in seen:
                 dropped["duplicate"] = dropped.get("duplicate", 0) + 1
                 report_progress()
                 continue
 
-            if identifier:
-                seen.add(identifier)
-
+            seen.add(effective_identity)
             items.append(item)
-            page.append((identifier, items[-1]))
+            page.append((effective_identity, items[-1]))
             report_progress()
             if len(items) >= target:
                 break

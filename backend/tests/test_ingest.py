@@ -3769,3 +3769,50 @@ def test_journal_replacement_accounts_for_old_records_absent_from_corpus(
     }
     assert data["dropped_total"] == 2
     assert data["scanned"] == data["kept"] + data["dropped_total"]
+
+
+def test_harvest_drops_records_without_effective_identity_and_deduplicates_urls(tmp_path, caplog):
+    records = [
+        FakeRecord(make_metadata("URL-only", "a" * 60, url="http://x/shared.pdf")),
+        FakeRecord(make_metadata("Duplicate URL", "b" * 60, url="http://x/shared.pdf")),
+        FakeRecord(make_metadata("No identity", "c" * 60, url="")),
+    ]
+    stats = {}
+    with caplog.at_level("INFO"):
+        items = harvest_into(tmp_path, target=10, records=records, stats=stats)
+    assert len(items) == 1
+    assert items[0]["oai_identifier"] == ""
+    assert stats["dropped"] == {"duplicate": 1, "missing_identity": 1}
+    assert stats["scanned"] == stats["kept"] + stats["dropped_total"]
+
+
+def test_harvest_resume_percent_never_exceeds_100(tmp_path, caplog):
+    existing = [_corpus_item(f"Record {i}", f"oai:test:{i}") for i in range(3)]
+    _write_journal_lines(tmp_path / "temp", existing)
+    with caplog.at_level("INFO"):
+        result = harvest_into(tmp_path, target=2, records=[])
+    resume = next(record for record in caplog.records if record.getMessage() == "harvest resume")
+    assert len(result) == 3
+    assert resume.extra_data["percent"] == 100.0
+
+
+def test_harvest_initial_sickle_request_has_heartbeat(tmp_path, monkeypatch, caplog):
+    from threading import Event
+    import logging
+    heartbeat_seen = Event()
+    class Handler(logging.Handler):
+        def emit(self, record):
+            if record.getMessage() == "harvest progress":
+                heartbeat_seen.set()
+    handler = Handler()
+    logger = logging.getLogger("aisen.ingest")
+    logger.addHandler(handler)
+    def blocked_default_records(endpoint, token=None):
+        assert heartbeat_seen.wait(timeout=1), "initial OAI request had no heartbeat"
+        return []
+    monkeypatch.setattr(harvest_module, "_default_records", blocked_default_records)
+    try:
+        with caplog.at_level("INFO"):
+            harvest_into(tmp_path, target=1, progress_every=0.1)
+    finally:
+        logger.removeHandler(handler)
