@@ -3,11 +3,77 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 from . import settings
+
+
+class ProgressReporter:
+    """Emit wall-clock progress lines with the shared ingestion vocabulary."""
+
+    def __init__(
+        self,
+        stage: str,
+        total: int | None = None,
+        *,
+        interval_s: float | None = None,
+        start_done: int = 0,
+        message: str | None = None,
+    ) -> None:
+        self.stage = stage
+        self.total = total
+        self.start_done = int(start_done)
+        configured = settings.get().progress_every if interval_s is None else interval_s
+        self.interval_s = max(0.1, float(configured))
+        self.started = time.monotonic()
+        self.last_logged = self.started
+        self.message = message or f"{stage} progress"
+        self.logger = logging.getLogger("aisen.ingest")
+
+    def report(
+        self,
+        done: int,
+        *,
+        extra: dict[str, object] | None = None,
+        force: bool = False,
+    ) -> bool:
+        """Log after the configured wall-clock interval; return whether emitted."""
+        now = time.monotonic()
+        if not force and now - self.last_logged < self.interval_s:
+            return False
+        elapsed_s = max(now - self.started, 1e-9)
+        processed = max(0, int(done) - self.start_done)
+        rate = processed / elapsed_s
+        percent = (
+            100.0 * int(done) / self.total
+            if self.total is not None and self.total > 0
+            else None
+        )
+        eta = (
+            max(0, self.total - int(done)) / rate
+            if self.total is not None and rate > 0
+            else None
+        )
+        data: dict[str, object] = {
+            "stage": self.stage,
+            "done": int(done),
+            "total": self.total,
+            "percent": percent,
+            "rate_per_s": rate,
+            "eta_s": eta,
+        }
+        if extra:
+            data.update(extra)
+        self.logger.info(
+            self.message,
+            extra={"extra_data": data},
+        )
+        self.last_logged = now
+        return True
 
 
 def _utc_now() -> str:
@@ -56,7 +122,9 @@ def _write_run_summary(
         "stage": stage,
         "started_at": started_at,
         "finished_at": _utc_now(),
-        "duration_s": round(duration_s, 1),
+        "duration_s": round(duration_s, 1),  # Backward-compatible run-duration alias.
+        "run_duration_s": round(duration_s, 1),
+        "stage_durations_s": counts.get("stage_durations_s", {}),
         "records_harvested": counts.get("records"),
         "records_skipped": counts.get("skipped"),
         "documents_indexed": counts.get("documents"),

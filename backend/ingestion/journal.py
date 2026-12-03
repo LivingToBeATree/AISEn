@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Sequence
 
 from .paths import harvest_paths
+from .reporting import ProgressReporter
 
 
 def _atomic_write(path: Path, text: str) -> None:
@@ -80,25 +81,39 @@ def _read_journal(path: Path) -> tuple[list[dict], set[str]]:
         handle = path.open("r", encoding="utf-8")
     except OSError:
         return items, seen
+    # The number of entries is not known without a second full file pass.
+    # Keep the shared progress unit as records and expose bytes as a secondary
+    # counter rather than making this stage's done/rate units differ.
+    progress = ProgressReporter(
+        "journal_read", total=None, message="journal read progress"
+    )
+    bytes_read = 0
+    records_read = 0
     with handle:
         for line in handle:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                entry = json.loads(line)
-            except ValueError:
-                # A torn final line from a hard kill: the cursor is authoritative.
-                continue
-            identifier = entry.pop("_identifier", "")
-            if identifier and identifier in seen:
-                continue
-            if identifier:
-                # Older journals kept the OAI identifier only in this private
-                # field; restore it to the public harvest output on resume.
-                entry.setdefault("oai_identifier", identifier)
-            seen.add(identifier)
-            items.append(entry)
+            bytes_read += len(line.encode("utf-8"))
+            stripped = line.strip()
+            if stripped:
+                records_read += 1
+                try:
+                    entry = json.loads(stripped)
+                except ValueError:
+                    # A torn final line from a hard kill: the cursor is authoritative.
+                    entry = None
+                if entry is not None:
+                    identifier = entry.pop("_identifier", "")
+                    if not (identifier and identifier in seen):
+                        if identifier:
+                            entry.setdefault("oai_identifier", identifier)
+                        seen.add(identifier)
+                        items.append(entry)
+            progress.report(
+                records_read,
+                extra={
+                    "bytes_read": bytes_read,
+                    "records_kept": len(items),
+                },
+            )
     return items, seen
 
 
@@ -114,14 +129,18 @@ def _write_harvest_journal_snapshot(
     """
     journal = harvest_paths(temp_dir)["journal"]
     lines: list[str] = []
-    for position, item in enumerate(items):
+    progress = ProgressReporter(
+        "journal_snapshot", total=len(items), message="journal snapshot progress"
+    )
+    for position, item in enumerate(items, start=1):
         identifier = str(item.get("oai_identifier") or "").strip()
         if not identifier:
             raise ValueError(
                 "Cannot snapshot the harvest journal: record at position "
-                f"{position} has no OAI identifier."
+                f"{position - 1} has no OAI identifier."
             )
         payload = dict(item)
         payload["_identifier"] = identifier
         lines.append(json.dumps(payload, ensure_ascii=False))
+        progress.report(position, extra={"records_written": position})
     _write(journal, "".join(line + "\n" for line in lines))

@@ -15,7 +15,7 @@ from typing import Iterable
 from . import settings
 from .journal import _load_harvest_state, _read_journal, _write
 from .paths import harvest_paths, sync_pending_path
-from .reporting import _utc_now
+from .reporting import ProgressReporter, _utc_now
 
 log = logging.getLogger("aisen.ingest")
 
@@ -24,7 +24,23 @@ log = logging.getLogger("aisen.ingest")
 UNKNOWN_DATE = "Tanggal tidak diketahui"
 
 class OAIRecordError(ValueError):
-    """An OAI-PMH record is malformed, so the sync checkpoint must not advance."""
+    """A malformed OAI record blocks sync checkpoint advancement.
+
+    Counts are attached so a failed sync can account for the record without
+    committing the sync checkpoint.
+    """
+
+    def __init__(
+        self, message: str, *, records_seen: int = 1,
+        dropped: dict[str, int] | None = None, identifier: str | None = None,
+        reason: str = "blocked",
+    ) -> None:
+        super().__init__(message)
+        self.records_seen = int(records_seen)
+        self.dropped = dict(dropped or {reason: 1})
+        self.records_kept = max(0, self.records_seen - sum(self.dropped.values()))
+        self.identifier = identifier
+        self.reason = reason
 
 
 # ---- helpers ---------------------------------------------------------------
@@ -117,13 +133,23 @@ def _resume_snapshot() -> dict | None:
     """
     paths = harvest_paths()
     try:
-        records = sum(
-            1
-            for line in paths["journal"].read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        )
+        handle = paths["journal"].open("r", encoding="utf-8")
     except OSError:
         return None
+    records = 0
+    bytes_read = 0
+    progress = ProgressReporter(
+        "harvest_resume", total=None,
+        message="harvest resume snapshot progress",
+    )
+    with handle:
+        for line in handle:
+            bytes_read += len(line.encode("utf-8"))
+            if line.strip():
+                records += 1
+                progress.report(
+                    records, extra={"bytes_read": bytes_read, "records_read": records}
+                )
     if not records:
         return None
     state = _load_harvest_state(paths["state"]) or {}
@@ -156,15 +182,23 @@ def _rebuild_journal_from_corpus(out: Path, journal: Path) -> tuple[int, int, bo
     readable = items is not None
     if items is None:
         items = []
-    known = [
-        item for item in items
-        if isinstance(item, dict) and str(item.get("oai_identifier") or "").strip()
-    ]
+    known: list[dict] = []
+    filter_progress = ProgressReporter(
+        "harvest", total=len(items), message="harvest journal filter progress"
+    )
+    for position, item in enumerate(items, start=1):
+        if isinstance(item, dict) and str(item.get("oai_identifier") or "").strip():
+            known.append(item)
+        filter_progress.report(position, extra={"records_kept": len(known)})
     lines = []
-    for item in known:
+    write_progress = ProgressReporter(
+        "harvest", total=len(known), message="harvest journal rebuild progress"
+    )
+    for position, item in enumerate(known, start=1):
         payload = dict(item)
         payload["_identifier"] = str(item["oai_identifier"]).strip()
         lines.append(json.dumps(payload, ensure_ascii=False))
+        write_progress.report(position, extra={"records_written": position})
     existing, _ = _read_journal(journal)
     dropped = len(existing) if not readable else 0
     _write(journal, "".join(line + "\n" for line in lines))
@@ -242,7 +276,7 @@ def harvest(
     if target < 1:
         raise ValueError(f"--target must be >= 1 (got {target})")
 
-    every = progress_every or s.progress_every
+    progress_interval_s = max(0.1, float(progress_every or s.progress_every))
     paths = harvest_paths(temp_dir)
     journal, state_path, out = paths["journal"], paths["state"], Path(output)
 
@@ -289,14 +323,60 @@ def harvest(
     token = state.get("next_token") or None
     scanned = int(state.get("scanned") or 0)
     resumed_at = len(items)
-    skipped = 0
+    # The journal is fsynced before the page cursor/state is advanced. If the
+    # process died in that small window, some kept records are already in the
+    # journal but are not included in the checkpoint's scanned/valid totals.
+    # Count those persisted records as kept work before the page is replayed;
+    # replayed copies will then be counted as duplicates, preserving
+    # scanned == kept + dropped across recovery.
+    checkpoint_valid = int(state.get("valid") or 0)
+    journal_ahead = max(0, resumed_at - checkpoint_valid)
+    scanned += journal_ahead
+    dropped: dict[str, int] = {
+        str(reason): int(count)
+        for reason, count in (state.get("dropped") or {}).items()
+    }
+    # Checkpoint counters are the authority for how many records should have
+    # been dropped before the journal-ahead window. Preserve reason detail only
+    # when it reconciles; otherwise report the difference as unclassified.
+    expected_dropped = max(0, scanned - resumed_at)
+    recorded_dropped = sum(dropped.values())
+    if recorded_dropped != expected_dropped:
+        if dropped:
+            log.warning(
+                "harvest resume drop accounting reconciled",
+                extra={"extra_data": {
+                    "expected_dropped": expected_dropped,
+                    "recorded_dropped": recorded_dropped,
+                }},
+            )
+        dropped = (
+            {"previously_unclassified": expected_dropped}
+            if expected_dropped else {}
+        )
+    skipped = int(dropped.get("parse_error") or 0)
+    progress = ProgressReporter(
+        "harvest", total=None, interval_s=progress_interval_s,
+        start_done=scanned, message="harvest progress",
+    )
+
+    def report_progress() -> None:
+        progress.report(
+            scanned,
+            extra={
+                "kept": len(items),
+                "dropped": dropped.copy(),
+                "dropped_total": sum(dropped.values()),
+            },
+        )
 
     if resumed_at:
         log.info(
             "harvest resume",
-            extra={"extra_data": {
-                "valid": resumed_at,
-                "target": target,
+            extra={"event": "resume", "extra_data": {
+                "stage": "harvest", "done": resumed_at, "total": target,
+                "percent": 100.0 * resumed_at / target if target else None,
+                "rate_per_s": None, "eta_s": None, "reused": resumed_at,
                 "token": token or "-",
             }},
         )
@@ -310,13 +390,20 @@ def harvest(
             extra={"extra_data": {
                 "valid": len(items),
                 "scanned": scanned,
+                "kept": len(items),
+                "dropped": dropped,
+                "dropped_total": sum(dropped.values()),
                 "skipped": skipped,
                 "resumed_from": resumed_at,
                 "out": out,
             }},
         )
         if stats is not None:
-            stats.update({"scanned": scanned, "skipped": skipped})
+            stats.update({
+                "scanned": scanned, "kept": len(items),
+                "dropped": dropped.copy(), "dropped_total": sum(dropped.values()),
+                "skipped": skipped,
+            })
         return items
 
     journal.parent.mkdir(parents=True, exist_ok=True)
@@ -352,6 +439,7 @@ def harvest(
                     "next_token": _page_cursor(stream),
                     "valid": len(items),
                     "scanned": scanned_so_far,
+                    "dropped": dropped.copy(),
                     "target": target,
                     "endpoint": endpoint,
                     "updated_at": _utc_now(),
@@ -374,31 +462,21 @@ def harvest(
                 break
 
             scanned += 1
+            identifier = ""
             try:
                 metadata = record.metadata
             except AttributeError:
-                continue  # a deleted record carries no metadata: not an error
-
-            header = getattr(record, "header", None)
-            identifier = getattr(header, "identifier", "") or ""
-            datestamp = getattr(header, "datestamp", "") or ""
-
-            # Both the filter and the mapping read fields that a broken record
-            # can leave malformed (a non-list <dc:creator>, a value that is not
-            # a string), so both are guarded: one bad record must not abort a
-            # 48k-record harvest. Skipping is safe because the cursor is
-            # page-granular, so the record will not be fetched again; the
-            # warning is the only trace, which is why it carries the identifier.
-            try:
-                if not is_valid_record(metadata):
-                    continue
-                item = record_to_item(
-                    metadata,
-                    oai_identifier=identifier,
-                    oai_datestamp=datestamp,
-                )
-            except Exception as error:  # noqa: BLE001 - any failure is one bad record
+                dropped["deleted"] = dropped.get("deleted", 0) + 1
+                report_progress()
+                continue
+            except Exception as error:  # noqa: BLE001 - malformed record payload
                 skipped += 1
+                dropped["parse_error"] = dropped.get("parse_error", 0) + 1
+                try:
+                    header = getattr(record, "header", None)
+                    identifier = getattr(header, "identifier", "") or ""
+                except Exception:  # noqa: BLE001 - identifier may be malformed too
+                    identifier = ""
                 log.warning(
                     "harvest skipped record",
                     extra={"extra_data": {
@@ -406,9 +484,38 @@ def harvest(
                         "reason": "{}: {}".format(type(error).__name__, error),
                     }},
                 )
+                report_progress()
+                continue
+
+            try:
+                header = getattr(record, "header", None)
+                identifier = str(getattr(header, "identifier", "") or "")
+                datestamp = str(getattr(header, "datestamp", "") or "")
+                if not is_valid_record(metadata):
+                    dropped["unsuitable"] = dropped.get("unsuitable", 0) + 1
+                    report_progress()
+                    continue
+                item = record_to_item(
+                    metadata,
+                    oai_identifier=identifier,
+                    oai_datestamp=datestamp,
+                )
+            except Exception as error:  # noqa: BLE001 - one bad record is not fatal
+                skipped += 1
+                dropped["parse_error"] = dropped.get("parse_error", 0) + 1
+                log.warning(
+                    "harvest skipped record",
+                    extra={"extra_data": {
+                        "id": identifier or "-",
+                        "reason": "{}: {}".format(type(error).__name__, error),
+                    }},
+                )
+                report_progress()
                 continue
 
             if identifier and identifier in seen:
+                dropped["duplicate"] = dropped.get("duplicate", 0) + 1
+                report_progress()
                 continue
 
             if identifier:
@@ -416,12 +523,7 @@ def harvest(
 
             items.append(item)
             page.append((identifier, items[-1]))
-
-            if len(items) % every == 0:
-                log.info(
-                    "harvesting",
-                    extra={"extra_data": {"valid": len(items), "scanned": scanned}},
-                )
+            report_progress()
             if len(items) >= target:
                 break
             # Commit when the response that produced the buffered records has
@@ -440,11 +542,18 @@ def harvest(
         extra={"extra_data": {
             "valid": len(items),
             "scanned": scanned,
+            "kept": len(items),
+            "dropped": dropped,
+            "dropped_total": sum(dropped.values()),
             "skipped": skipped,
             "resumed_from": resumed_at,
             "out": out,
         }},
     )
     if stats is not None:
-        stats.update({"scanned": scanned, "skipped": skipped})
+        stats.update({
+            "scanned": scanned, "kept": len(items),
+            "dropped": dropped.copy(), "dropped_total": sum(dropped.values()),
+            "skipped": skipped,
+        })
     return items

@@ -453,40 +453,34 @@ If the bands overlap, fix retrieval rather than inventing a threshold.
 Long-running work announces itself, so a silent process is never mistaken for a
 hang:
 
-- **Ingestion** logs a harvest line every `PROGRESS_EVERY` records and an encode
-  line per `EMBED_CHUNK_SIZE` documents, including rate and ETA
-  (`embedding | done=25000/47993, pct=52%, rate=19.3/s, eta=19m`). Each stage is
-  timed, and the run ends with `ingest complete | took=41m12s, records=47993` or
-  `INGEST FAILED | stage=index, after=2m03s, error="TypeError: …"`.
-- **Log shape.** Terminal lines are a frame, a phrase, then the data:
-
+- **Ingestion progress.** Long-running harvest, sync, journal, index, embedding,
+  and upsert loops emit a heartbeat every `PROGRESS_EVERY` seconds (30 by
+  default), including when records are rejected, deleted, duplicated, or
+  unchanged. When a total is known, progress uses the same structured fields
+  everywhere: `stage`, `done`, `total`, `percent`, `rate_per_s`, and
+  `eta_s` (for example `stage=embedding, done=25000, total=47993,
+  percent=52.1, rate_per_s=19.3, eta_s=1190`). An unknown total is emitted as
+  null, alongside known counters such as `kept` and `dropped`. Resume lines
+  use the same fields and include `reused`.
+- **Stage timing and outcomes.** Each `stage complete` line reports its own
+  `duration_s`; the final `ingest complete` line reports `run_duration_s`
+  separately, plus `stage_durations_s`. Successful runs persist both to
+  `data/history.json`. A failed OAI sync reports the scanned/kept counts and
+  dropped reasons, including the record that blocked the checkpoint, without
+  advancing that checkpoint.
+- **Log shape.** Both formatters use the same structured event. Timestamps
+  are UTC ISO-8601 with millisecond precision. Text output keeps a compact
+  frame, phrase, and key/value data; nested values are flattened with
+  dot-separated names:
   ```
-  [24-11-2026|07:44:54.123] [INFO] [ingest]: harvest complete | valid=47945, scanned=55575
-  [24-11-2026|07:44:54.124] [WARNING] [ingest]: collection is empty
-  [24-11-2026|07:44:54.125] [CRITICAL] [ingest]: boom
+  [2026-12-03T05:04:07.123+00:00] [INFO] [ingest]: harvest progress | event="harvest_progress", stage="harvest", done=25000, total=47993, percent=52.1, rate_per_s=19.3, eta_s=1190
   ```
-
-  The first cell is `DD-MM-YYYY|HH:MM:SS.mmm` in local time, so a log kept from
-  yesterday still says when a line was written. "Local" is `TZ`: containers are
-  given `Asia/Jakarta` by Compose, so their lines read WIB and match the wall
-  clock; a host run leaves the machine's zone alone unless `TZ` is set, and an
-  unknown value is rejected at startup rather than silently falling back to UTC.
-  `nginx` access logs read the same value. The date and the clock are joined
-  by a bare `|` with no spaces; the data divider is ` | ` with spaces, so the two
-  cannot be confused. Three tight cells (`[INFO]`, never `[ INFO ]`), one space
-  between them, `: `
-  before the phrase, ` | ` before the data, `, ` between pairs. Nothing is padded
-  to a column: the `:` is the anchor the eye lands on, and the phrase starts a few
-  characters later on a `[CRITICAL]` line than on an `[INFO]` one — that is the
-  trade for a shorter, simpler line. Punctuation is classified by where it sits:
-  the frame and the three dividers are structure; `key=value` is data; inside a
-  value everything is passed through byte-for-byte — a `:` in `TypeError: x`, a
-  `{}` in a metadata repr and a `%` in `pct=52%` are content. A value is quoted
-  only when it holds a space, a quote or a newline, which keeps a multi-line error
-  message on one line and keeps an unquoted ` | ` unambiguous. Third-party
-  libraries log through the same handler; their DEBUG chatter is indented so it
-  reads as background. Use `LOG_FORMAT=json` when a collector is reading, not a
-  person.
+  JSON output has a stable envelope with `timestamp`, `severity`, `logger`,
+  `event`, and a typed `data` object. Text quotes string values using JSON
+  escaping, preserves numeric/boolean values, and renders nested fields such as
+  `dropped.deleted=2`; JSON keeps the same nested structure and native types.
+  Unknown non-JSON values fail explicitly rather than being silently stringified.
+  Set `LOG_FORMAT=json` when a collector is reading the logs.
 - **One writer.** `ingest.py` takes the `flock` through `locking.ingest_lock` on `data/temp/.ingest.lock`; a second
   run exits immediately with `another ingest is already running (pid …)`
   instead of interleaving a delete with the other run's inserts.

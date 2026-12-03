@@ -751,6 +751,11 @@ def test_incremental_harvest_merges_updates_additions_and_tombstones(tmp_path):
     assert merged[0]["creators"] == ["New author"]
     assert merged[1]["title"] == "New title"
     assert result["records_seen"] == 3
+    assert result["scanned"] == 3
+    assert result["records_kept"] == 2
+    assert result["dropped"] == {"deleted": 1}
+    assert result["dropped_total"] == 1
+    assert result["scanned"] == result["records_kept"] + result["dropped_total"]
     assert result["records_added"] == 1
     assert result["records_removed"] == 1
     assert result["tombstones"] == 1
@@ -1246,13 +1251,17 @@ def test_incremental_harvest_does_not_advance_after_bad_record(tmp_path):
     with pytest.raises(
         harvest_module.OAIRecordError,
         match="OAI_RECORD_BLOCKED.*could not process record",
-    ):
+    ) as error:
         sync_module.incremental_harvest(
             output=output,
             temp_dir=tmp_path / "temp",
             sickle_client=FakeSyncClient([BrokenRecord()]),
         )
 
+    assert error.value.records_seen == 1
+    assert error.value.records_kept == 0
+    assert error.value.dropped["parse_error"] == 1
+    assert sum(error.value.dropped.values()) == 1
     assert output.read_text(encoding="utf-8") == original
     assert not (tmp_path / "temp" / "oai_sync_state.json").exists()
 
@@ -1326,6 +1335,10 @@ def test_main_persists_greppable_oai_record_failure(tmp_path, monkeypatch, caplo
     ]
     assert len(blocked_logs) == 1
     assert blocked_logs[0].extra_data["code"] == "OAI_RECORD_BLOCKED"
+    assert blocked_logs[0].extra_data["scanned"] == 1
+    assert blocked_logs[0].extra_data["kept"] == 0
+    assert blocked_logs[0].extra_data["dropped_total"] == 1
+    assert blocked_logs[0].extra_data["blocked_reason"] == "blocked"
 
 
 def test_successful_sync_clears_previous_oai_failure_marker(tmp_path, monkeypatch):
@@ -3288,3 +3301,220 @@ def test_journal_write_lookup_names_the_entry_point_when_both_keys_miss(
         journal._write(tmp_path / "probe.json", "x")
 
     assert "python -m ingestion.ingest" in str(excinfo.value)
+
+
+def test_harvest_final_counts_reconcile_every_drop_reason(tmp_path, caplog):
+    records = [
+        object(),  # deleted: no metadata
+        FakeRecord(make_metadata("Penilaian Sejawat", "a" * 100)),
+        FakeRecord(make_metadata("Kept", "a" * 60), identifier="oai:kept"),
+        FakeRecord(make_metadata("Duplicate", "a" * 60), identifier="oai:kept"),
+    ]
+    stats = {}
+    with caplog.at_level("INFO"):
+        items = harvest_into(tmp_path, target=10, records=records, stats=stats)
+
+    complete = next(
+        record for record in caplog.records
+        if record.getMessage() == "harvest complete"
+    )
+    data = complete.extra_data
+    assert data["scanned"] == 4
+    assert data["kept"] == len(items) == 1
+    assert data["dropped"] == {"deleted": 1, "unsuitable": 1, "duplicate": 1}
+    assert data["dropped_total"] == 3
+    assert data["scanned"] == data["kept"] + data["dropped_total"]
+    assert stats["dropped"] == data["dropped"]
+
+
+def test_harvest_progress_is_time_based_and_checks_rejected_records(tmp_path, monkeypatch, caplog):
+    ticks = iter([0.0, 1.1, 2.2, 3.3])
+    monkeypatch.setattr(reporting.time, "monotonic", lambda: next(ticks))
+    records = [
+        FakeRecord(make_metadata("Penilaian Sejawat", "a" * 100)),
+        FakeRecord(make_metadata("Kept", "a" * 60)),
+        FakeRecord(make_metadata("Penilaian Sejawat", "b" * 100)),
+    ]
+    with caplog.at_level("INFO"):
+        harvest_into(tmp_path, target=10, records=records, progress_every=1)
+
+    lines = [
+        record for record in caplog.records
+        if record.getMessage() == "harvest progress"
+    ]
+    assert len(lines) >= 2
+
+
+def test_run_summary_persists_run_and_stage_durations(tmp_path, monkeypatch):
+    import dataclasses
+
+    data_dir = tmp_path / "data"
+    monkeypatch.setattr(
+        ingestion_settings,
+        "_current",
+        dataclasses.replace(
+            ingestion_settings.get(),
+            ingest_json_path=str(data_dir / "documents.json"),
+        ),
+    )
+    reporting._write_run_summary(
+        status="ok",
+        stage="index",
+        started_at="2026-01-01T00:00:00+00:00",
+        duration_s=8.0,
+        counts={"stage_durations_s": {"harvest": 3.0, "index": 4.0}},
+    )
+    entry = json.loads((data_dir / "history.json").read_text(encoding="utf-8"))
+    assert entry["run_duration_s"] == 8.0
+    assert entry["duration_s"] == 8.0
+    assert entry["stage_durations_s"] == {"harvest": 3.0, "index": 4.0}
+
+
+def test_main_reports_stage_local_durations_separately_from_run(tmp_path, monkeypatch, caplog):
+    import dataclasses
+
+    data_dir = tmp_path / "data"
+    monkeypatch.setattr(
+        ingestion_settings,
+        "_current",
+        dataclasses.replace(
+            ingestion_settings.get(),
+            ingest_json_path=str(data_dir / "documents.json"),
+            temp_dir=str(data_dir / "temp"),
+        ),
+    )
+    monkeypatch.setattr(ingest, "ingest_lock", lambda: nullcontext())
+    monkeypatch.setattr(ingest, "reset_incremental_sync_state", lambda: None)
+
+    class Clock:
+        now = 0.0
+
+        def monotonic(self):
+            return self.now
+
+        def advance(self, seconds):
+            self.now += seconds
+
+    clock = Clock()
+    monkeypatch.setattr(ingest.time, "monotonic", clock.monotonic)
+
+    def fake_harvest(**kwargs):
+        clock.advance(2.0)
+        kwargs["stats"].update({
+            "scanned": 3, "kept": 2, "dropped": {"unsuitable": 1},
+            "dropped_total": 1, "skipped": 0,
+        })
+        return [{"title": "A"}, {"title": "B"}]
+
+    def fake_index(**kwargs):
+        clock.advance(3.0)
+        return 2
+
+    monkeypatch.setattr(ingest, "harvest", fake_harvest)
+    monkeypatch.setattr(ingest, "build_index", fake_index)
+    summary = {}
+    monkeypatch.setattr(
+        ingest, "_write_run_summary", lambda **kwargs: summary.update(kwargs)
+    )
+
+    with caplog.at_level("INFO"):
+        assert ingest.main(["--all"]) == 0
+
+    assert summary["duration_s"] == 5.0
+    assert summary["counts"]["stage_durations_s"] == {"harvest": 2.0, "index": 3.0}
+    stage_lines = [
+        record for record in caplog.records
+        if record.getMessage() == "stage complete"
+    ]
+    durations = {
+        record.extra_data["stage"]: record.extra_data["duration_s"]
+        for record in stage_lines
+    }
+    assert durations == {"harvest": 2.0, "index": 3.0}
+
+
+
+def test_incremental_sync_counts_every_drop_reason(tmp_path):
+    output = _write_existing_documents(
+        tmp_path / "documents.json",
+        [
+            {
+                "title": "To withdraw", "creators": [], "description": "existing",
+                "url": "http://x/delete.pdf", "date": "2024",
+                "oai_identifier": "oai:test:delete", "oai_datestamp": "2026-11-20",
+            },
+            {
+                "title": "Existing", "creators": [], "description": "existing",
+                "url": "http://x/existing.pdf", "date": "2024",
+                "oai_identifier": "oai:test:existing", "oai_datestamp": "2026-11-20",
+            },
+        ],
+    )
+    records = [
+        FakeSyncRecord(
+            "oai:test:new", "2026-11-29",
+            make_metadata("New record", "valid abstract " + "x" * 60),
+        ),
+        FakeSyncRecord(
+            "oai:test:new", "2026-11-29",
+            make_metadata("Duplicate", "valid abstract " + "y" * 60),
+        ),
+        FakeSyncRecord(
+            "oai:test:unsuitable", "2026-11-29",
+            make_metadata("Too short", "tiny"),
+        ),
+        FakeSyncRecord(
+            "oai:test:delete", "2026-11-29", metadata=None, deleted=True,
+        ),
+    ]
+    result = sync_module.incremental_harvest(
+        output=output,
+        temp_dir=tmp_path / "temp",
+        now=datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc),
+        sickle_client=FakeSyncClient(records),
+    )
+
+    assert result["scanned"] == 4
+    assert result["records_kept"] == 1
+    assert result["dropped"] == {
+        "deleted": 1, "unsuitable": 1, "duplicate": 1,
+    }
+    assert result["dropped_total"] == 3
+    assert result["scanned"] == result["records_kept"] + result["dropped_total"]
+
+
+def test_harvest_resume_reconciles_journal_written_ahead_of_checkpoint(tmp_path, caplog):
+    # The page journal is fsynced before harvest_state.json is updated. Simulate
+    # a crash between those writes: the journal has two persisted records while
+    # the checkpoint still remembers only the prior one.
+    first = [
+        _corpus_item("A", "oai:A"),
+        _corpus_item("B", "oai:B"),
+    ]
+    _write_journal_lines(tmp_path / "temp", first)
+    state_path = paths.harvest_paths(tmp_path / "temp")["state"]
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(
+        json.dumps({"valid": 1, "scanned": 1, "next_token": None, "dropped": {}}),
+        encoding="utf-8",
+    )
+
+    replay = [
+        FakeRecord(make_metadata("A", "a" * 60), identifier="oai:A"),
+        FakeRecord(make_metadata("B", "b" * 60), identifier="oai:B"),
+        FakeRecord(make_metadata("C", "c" * 60), identifier="oai:C"),
+    ]
+    with caplog.at_level("INFO"):
+        items = harvest_into(tmp_path, target=3, records=replay)
+
+    complete = next(
+        record for record in caplog.records
+        if record.getMessage() == "harvest complete"
+    )
+    data = complete.extra_data
+    assert [item["oai_identifier"] for item in items] == ["oai:A", "oai:B", "oai:C"]
+    assert data["scanned"] == 5
+    assert data["kept"] == 3
+    assert data["dropped"] == {"duplicate": 2}
+    assert data["dropped_total"] == 2
+    assert data["scanned"] == data["kept"] + data["dropped_total"]

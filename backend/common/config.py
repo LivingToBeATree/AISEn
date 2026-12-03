@@ -51,10 +51,8 @@ DEFAULT_MIN_DESCRIPTION_CHARS = 50
 # directory is disposable by definition, so deleting it only costs rework.
 DEFAULT_TEMP_DIR = "data/temp"
 
-# How often the long stages report progress. Both are deliberately configurable:
-# a 48k-record harvest is minutes of silence at the defaults, and a quiet log is
-# indistinguishable from a hung process.
-DEFAULT_PROGRESS_EVERY = 250
+# Minimum wall-clock seconds between progress lines for long-running loops.
+DEFAULT_PROGRESS_EVERY = 30
 DEFAULT_EMBED_CHUNK_SIZE = 5000
 
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
@@ -173,7 +171,7 @@ class Settings:
                 f"(got {self.embed_device!r})."
             )
         if self.progress_every < 1:
-            problems.append("PROGRESS_EVERY must be >= 1.")
+            problems.append("PROGRESS_EVERY must be >= 1 second.")
         if self.embed_chunk_size < 1:
             problems.append("EMBED_CHUNK_SIZE must be >= 1.")
         if not 1 <= self.insert_batch_size <= CHROMA_MAX_BATCH:

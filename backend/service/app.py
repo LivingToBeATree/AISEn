@@ -507,7 +507,7 @@ async def _summarize(query: str, results: list[SearchResult]) -> str:
         )
         raise SummaryError("LLM tidak merespons tepat waktu. Coba lagi.") from None
     except LLMError as exc:
-        log.warning("LLM failed", extra={"extra_data": {"reason": exc}})
+        log.warning("LLM failed", extra={"extra_data": {"reason": str(exc)}})
         raise SummaryError(str(exc)) from exc
     except Exception:
         log.exception("LLM failed", extra={"extra_data": {"reason": "unexpected error"}})

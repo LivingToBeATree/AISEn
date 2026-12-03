@@ -19,7 +19,7 @@ from .journal import (
     _load_harvest_state, _write, _write_harvest_journal_snapshot,
 )
 from .paths import sync_pending_path, sync_state_path
-from .reporting import _utc_now
+from .reporting import ProgressReporter, _utc_now
 
 log = logging.getLogger("aisen.ingest")
 
@@ -35,29 +35,40 @@ def _merge_oai_changes(
     changes: dict[str, dict | None],
 ) -> tuple[list[dict], int, int]:
     """Apply changed records and tombstones to the current JSON corpus."""
-    positions = {
-        str(item.get("oai_identifier") or "").strip(): index
-        for index, item in enumerate(existing_items)
-    }
+    positions: dict[str, int] = {}
+    position_progress = ProgressReporter(
+        "sync", total=len(existing_items), message="sync merge preparation progress"
+    )
+    for index, item in enumerate(existing_items, start=1):
+        positions[str(item.get("oai_identifier") or "").strip()] = index - 1
+        position_progress.report(index, extra={"records_indexed": index})
     merged = list(existing_items)
     added = 0
     removed: set[str] = set()
-    for identifier, item in changes.items():
+    merge_progress = ProgressReporter(
+        "sync", total=len(changes), message="sync merge progress"
+    )
+    for index, (identifier, item) in enumerate(changes.items(), start=1):
         position = positions.get(identifier)
         if item is None:
             if position is not None:
                 removed.add(identifier)
-            continue
-        if position is None:
+        elif position is None:
             merged.append(item)
             added += 1
         else:
             merged[position] = item
+        merge_progress.report(index, extra={"changes_applied": index})
     if removed:
-        merged = [
-            item for item in merged
-            if str(item.get("oai_identifier") or "").strip() not in removed
-        ]
+        filtered: list[dict] = []
+        removal_progress = ProgressReporter(
+            "sync", total=len(merged), message="sync deletion merge progress"
+        )
+        for position, item in enumerate(merged, start=1):
+            if str(item.get("oai_identifier") or "").strip() not in removed:
+                filtered.append(item)
+            removal_progress.report(position, extra={"records_kept": len(filtered)})
+        merged = filtered
     return merged, added, len(removed)
 
 
@@ -115,6 +126,9 @@ def incremental_harvest(
         )
 
     positions: dict[str, int] = {}
+    position_progress = ProgressReporter(
+        "sync", total=len(existing_items), message="sync baseline indexing progress"
+    )
     for position, item in enumerate(existing_items):
         if not isinstance(item, dict):
             raise ValueError(f"Record {position} in {output} is not a JSON object.")
@@ -129,6 +143,7 @@ def incremental_harvest(
                 f"Existing documents.json contains duplicate OAI identifier {identifier!r}."
             )
         positions[identifier] = position
+        position_progress.report(position + 1, extra={"records_indexed": position + 1})
 
     pending_file = sync_pending_path(temp_dir)
     if pending_file.exists():
@@ -138,10 +153,14 @@ def incremental_harvest(
                 "A pending OAI sync belongs to a different endpoint or is unreadable. "
                 "Review TEMP_DIR/oai_sync_pending.json before continuing."
             )
-        pending_changes = {
-            entry["identifier"]: entry["item"]
-            for entry in pending.get("changes", [])
-        }
+        pending_entries = pending.get("changes", [])
+        pending_changes: dict[str, dict | None] = {}
+        replay_progress = ProgressReporter(
+            "sync", total=len(pending_entries), message="sync pending replay progress"
+        )
+        for position, entry in enumerate(pending_entries, start=1):
+            pending_changes[entry["identifier"]] = entry["item"]
+            replay_progress.report(position, extra={"changes_replayed": position})
         merged, _, _ = _merge_oai_changes(existing_items, pending_changes)
         # The pending journal makes this operation replayable. Keep the harvest
         # journal synchronized before replacing documents.json; if either write
@@ -209,8 +228,12 @@ def incremental_harvest(
         # anchor the initial window to the newest timestamp already represented
         # in documents.json and retain the same overlap used by later syncs.
         baseline_datestamps: list[datetime] = []
-        for item in existing_items:
+        baseline_progress = ProgressReporter(
+            "sync", total=len(existing_items), message="sync baseline progress"
+        )
+        for position, item in enumerate(existing_items, start=1):
             value = str(item.get("oai_datestamp") or "").strip()
+            baseline_progress.report(position, extra={"records_scanned": position})
             if not value:
                 continue
             try:
@@ -263,7 +286,29 @@ def incremental_harvest(
     skipped = 0
     tombstones = 0
     invalid = 0
+    duplicates = 0
     records_seen = 0
+    seen_identifiers: set[str] = set()
+    dropped: dict[str, int] = {"deleted": 0, "unsuitable": 0, "duplicate": 0}
+    progress = ProgressReporter("sync", total=None, message="incremental harvest progress")
+
+    def report_progress() -> None:
+        progress.report(
+            records_seen,
+            extra={
+                "kept": max(0, records_seen - sum(dropped.values())),
+                "dropped": dropped.copy(),
+                "dropped_total": sum(dropped.values()),
+            },
+        )
+
+    def blocked(reason: str, message: str, identifier: str | None = None) -> OAIRecordError:
+        dropped[reason] = dropped.get(reason, 0) + 1
+        return OAIRecordError(
+            message, records_seen=records_seen, dropped=dropped,
+            identifier=identifier, reason=reason,
+        )
+
     records = client.ListRecords(
         **{
             "metadataPrefix": "oai_dc",
@@ -279,14 +324,16 @@ def incremental_harvest(
                 header = getattr(record, "header", None)
                 identifier = str(getattr(header, "identifier", "") or "").strip()
             except Exception as error:  # noqa: BLE001 - header must be trustworthy
-                raise OAIRecordError(
+                raise blocked(
+                    "invalid_header",
                     "OAI_RECORD_BLOCKED: could not read the OAI record header: "
-                    f"{type(error).__name__}: {error}"
+                    f"{type(error).__name__}: {error}",
                 ) from error
             if not identifier:
-                raise OAIRecordError(
+                raise blocked(
+                    "missing_identifier",
                     "OAI_RECORD_BLOCKED: OAI-PMH returned a record without an "
-                    "identifier; refusing to advance the sync checkpoint."
+                    "identifier; refusing to advance the sync checkpoint.",
                 )
 
             try:
@@ -295,14 +342,35 @@ def incremental_harvest(
                     raise ValueError("missing datestamp")
                 _parse_oai_datestamp(datestamp, granularity)
             except Exception as error:  # noqa: BLE001 - do not checkpoint past bad dates
-                raise OAIRecordError(
+                raise blocked(
+                    "invalid_datestamp",
                     f"OAI_RECORD_BLOCKED: record {identifier!r} has an invalid "
-                    f"datestamp: {type(error).__name__}: {error}"
+                    f"datestamp: {type(error).__name__}: {error}",
+                    identifier,
                 ) from error
 
-            if bool(getattr(record, "deleted", False)):
+            if identifier in seen_identifiers:
+                duplicates += 1
+                dropped["duplicate"] += 1
+                report_progress()
+                continue
+            seen_identifiers.add(identifier)
+
+            try:
+                is_deleted = bool(getattr(record, "deleted", False))
+            except Exception as error:  # noqa: BLE001 - deletion status must be trustworthy
+                raise blocked(
+                    "invalid_header",
+                    "OAI_RECORD_BLOCKED: could not read deletion status for "
+                    f"{identifier!r}: {type(error).__name__}: {error}",
+                    identifier,
+                ) from error
+
+            if is_deleted:
                 changes[identifier] = None
                 tombstones += 1
+                dropped["deleted"] += 1
+                report_progress()
                 continue
 
             try:
@@ -310,10 +378,14 @@ def incremental_harvest(
                 if not is_valid_record(metadata):
                     invalid += 1
                     skipped += 1
+                    dropped["unsuitable"] += 1
                     log.warning(
                         "incremental harvest skipped invalid record",
-                        extra={"extra_data": {"identifier": identifier}},
+                        extra={"extra_data": {
+                            "identifier": identifier, "reason": "unsuitable",
+                        }},
                     )
+                    report_progress()
                     continue
                 item = record_to_item(
                     metadata,
@@ -323,19 +395,28 @@ def incremental_harvest(
                 old_position = positions.get(identifier)
                 if old_position is None or existing_items[old_position] != item:
                     changes[identifier] = item
+                report_progress()
             except Exception as error:  # noqa: BLE001 - checkpoint must not pass a bad record
-                raise OAIRecordError(
+                raise blocked(
+                    "parse_error",
                     "OAI_RECORD_BLOCKED: could not process record {}: {}: {}".format(
                         identifier, type(error).__name__, error
-                    )
+                    ),
+                    identifier,
                 ) from error
     except NoRecordsMatch:
         log.info("incremental harvest found no matching OAI records")
 
     merged, added, removed_count = _merge_oai_changes(existing_items, changes)
-    deleted_identifiers = sorted(
-        identifier for identifier, item in changes.items() if item is None
+    deleted_identifiers: list[str] = []
+    delete_list_progress = ProgressReporter(
+        "sync", total=len(changes), message="sync deletion list progress"
     )
+    for position, (identifier, item) in enumerate(changes.items(), start=1):
+        if item is None:
+            deleted_identifiers.append(identifier)
+        delete_list_progress.report(position, extra={"deletions_found": len(deleted_identifiers)})
+    deleted_identifiers.sort()
     next_state = {
         "endpoint": endpoint,
         "granularity": granularity,
@@ -343,9 +424,15 @@ def incremental_harvest(
         "deleted_record_policy": deleted_policy,
         "updated_at": _utc_now(),
     }
+    dropped_final = {reason: count for reason, count in dropped.items() if count}
+    records_kept = max(0, records_seen - sum(dropped_final.values()))
     result = {
         "deleted_identifiers": deleted_identifiers,
         "records_seen": records_seen,
+        "scanned": records_seen,
+        "records_kept": records_kept,
+        "dropped": dropped_final,
+        "dropped_total": sum(dropped_final.values()),
         "records_added": added,
         "records_removed": removed_count,
         "tombstones": tombstones,
@@ -360,13 +447,17 @@ def incremental_harvest(
 
     # Persist the exact change set before replacing either corpus file. If
     # anything fails later, the next run replays this journal without re-querying OAI.
+    pending_changes_payload: list[dict[str, object]] = []
+    pending_write_progress = ProgressReporter(
+        "sync", total=len(changes), message="sync pending journal write progress"
+    )
+    for position, (identifier, item) in enumerate(changes.items(), start=1):
+        pending_changes_payload.append({"identifier": identifier, "item": item})
+        pending_write_progress.report(position, extra={"changes_written": position})
     pending_payload = {
         "endpoint": endpoint,
         "state": next_state,
-        "changes": [
-            {"identifier": identifier, "item": item}
-            for identifier, item in changes.items()
-        ],
+        "changes": pending_changes_payload,
         "result": result,
     }
     _write(
