@@ -38,7 +38,7 @@ from .harvest import OAIRecordError, _resume_snapshot, harvest
 from .index import build_index, delete_index_records, query_demo, upsert_index
 from .journal import _atomic_write
 from .locking import IngestLocked, ingest_lock
-from .reporting import _utc_now, _format_duration, _write_run_summary
+from .reporting import (\n    _utc_now, _format_duration, _write_run_summary,\n    begin_run, set_run_stage, mark_run_failed, finish_run,\n)
 from .sync import incremental_harvest
 from .sync_state import (
     _validate_sync_paths, _write_sync_failure, _clear_sync_failure,
@@ -159,8 +159,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             _validate_sync_paths(args.json, args.db)
 
         with ingest_lock():
+            begin_run(started_at=started_at, stage=stage)
             if args.all or args.harvest:
                 stage = "harvest"
+                set_run_stage(started_at=started_at, stage=stage)
                 stage_started = time.monotonic()
                 log.info(
                     "ingest start",
@@ -206,6 +208,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             if args.all or args.index:
                 stage = "index"
+                set_run_stage(started_at=started_at, stage=stage)
                 stage_started = time.monotonic()
                 log.info(
                     "stage start",
@@ -221,6 +224,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 if "device" in index_stats:
                     counts["device"] = index_stats["device"]
+                counts["corpus_hash"] = index_stats.get("corpus_hash")
                 counts["added"] = int(index_stats.get("added") or 0)
                 duration = finish_stage("index")
                 log.info(
@@ -234,6 +238,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             if args.upsert:
                 stage = "upsert"
+                set_run_stage(started_at=started_at, stage=stage)
                 stage_started = time.monotonic()
                 log.info(
                     "stage start",
@@ -255,6 +260,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 counts["added"] = int(upsert_stats.get("added") or 0)
                 if "device" in upsert_stats:
                     counts["device"] = upsert_stats["device"]
+                counts["corpus_hash"] = upsert_stats.get("corpus_hash")
+                counts["corpus_hash"] = upsert_stats.get("corpus_hash")
                 log.info(
                     "stage complete",
                     extra={"extra_data": {
@@ -270,6 +277,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             if args.sync:
                 stage = "sync"
+                set_run_stage(started_at=started_at, stage=stage)
                 stage_started = time.monotonic()
                 log.info(
                     "stage start",
@@ -374,6 +382,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             if args.query:
                 stage = "query"
+                set_run_stage(started_at=started_at, stage=stage)
                 stage_started = time.monotonic()
                 results = query_demo(
                     args.query, db_path=args.db, min_similarity=args.min_similarity
@@ -419,6 +428,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "OAI SYNC FAILURE MARKER WRITE FAILED",
                     extra={"extra_data": {"error": str(marker_error)}},
                 )
+        try:
+            mark_run_failed(
+                started_at=started_at, stage=stage,
+                error="{}: {}".format(type(error).__name__, error),
+            )
+        except OSError as marker_error:
+            log.error(
+                "INGEST RUN MARKER WRITE FAILED",
+                extra={"event": "ingest_run_marker_write_failed", "extra_data": {"error": str(marker_error)}},
+            )
         log.error(
             "INGEST FAILED",
             extra={"extra_data": {
@@ -446,6 +465,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         counts=counts,
         resume_from=resume_from,
     )
+    finish_run()
     log.info(
         "ingest complete",
         extra={"extra_data": {
