@@ -3893,3 +3893,83 @@ def test_journal_read_drops_records_without_any_identity(tmp_path, caplog):
     assert complete.extra_data["kept"] == 1
     assert complete.extra_data["dropped"] == {"missing_identity": 1}
     assert complete.extra_data["dropped_total"] == 1
+
+
+def test_run_marker_reports_interrupted_previous_stage(tmp_path, monkeypatch, caplog):
+    import dataclasses
+
+    data_dir = tmp_path / "data"
+    monkeypatch.setattr(
+        ingestion_settings,
+        "_current",
+        dataclasses.replace(
+            ingestion_settings.get(), ingest_json_path=str(data_dir / "documents.json")
+        ),
+    )
+
+    reporting.begin_run(started_at="2026-12-01T00:00:00+00:00", stage="index")
+    reporting.set_run_stage(
+        started_at="2026-12-01T00:00:00+00:00", stage="embedding"
+    )
+
+    with caplog.at_level("WARNING"):
+        reporting.begin_run(
+            started_at="2026-12-02T00:00:00+00:00", stage="harvest"
+        )
+
+    warning = next(
+        record for record in caplog.records
+        if record.getMessage() == "previous ingestion run did not complete"
+    )
+    assert warning.event == "ingest_previous_run_incomplete"
+    assert warning.extra_data["previous_started_at"] == "2026-12-01T00:00:00+00:00"
+    assert warning.extra_data["previous_stage"] == "embedding"
+    assert warning.extra_data["previous_status"] == "running"
+
+    marker = json.loads(
+        (data_dir / "ingest_in_progress.json").read_text(encoding="utf-8")
+    )
+    assert marker == {
+        "status": "running",
+        "started_at": "2026-12-02T00:00:00+00:00",
+        "stage": "harvest",
+    }
+
+
+def test_run_summary_compares_corpus_fingerprints(tmp_path, monkeypatch):
+    import dataclasses
+
+    data_dir = tmp_path / "data"
+    monkeypatch.setattr(
+        ingestion_settings,
+        "_current",
+        dataclasses.replace(
+            ingestion_settings.get(), ingest_json_path=str(data_dir / "documents.json")
+        ),
+    )
+
+    reporting._write_run_summary(
+        status="ok",
+        stage="index",
+        started_at="2026-12-01T00:00:00+00:00",
+        duration_s=10.0,
+        counts={"corpus_hash": "corpus-a"},
+    )
+    reporting._write_run_summary(
+        status="ok",
+        stage="upsert",
+        started_at="2026-12-02T00:00:00+00:00",
+        duration_s=5.0,
+        counts={"corpus_hash": "corpus-b"},
+    )
+
+    first, second = [
+        json.loads(line)
+        for line in (data_dir / "history.json").read_text(encoding="utf-8").splitlines()
+    ]
+    assert first["corpus_hash"] == "corpus-a"
+    assert first["previous_corpus_hash"] is None
+    assert first["corpus_changed"] is None
+    assert second["corpus_hash"] == "corpus-b"
+    assert second["previous_corpus_hash"] == "corpus-a"
+    assert second["corpus_changed"] is True
