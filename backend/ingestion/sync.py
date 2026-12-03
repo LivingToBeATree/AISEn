@@ -173,11 +173,21 @@ def incremental_harvest(
             stats.update(result)
             stats.pop("state", None)
             stats.pop("deleted_identifiers", None)
+        reused = len(pending_entries)
         log.info(
             "replayed pending incremental OAI sync",
-            extra={"extra_data": {
-                key: value for key, value in result.items()
-                if key not in {"state", "deleted_identifiers"}
+            extra={"event": "resume", "extra_data": {
+                **{
+                    key: value for key, value in result.items()
+                    if key not in {"state", "deleted_identifiers"}
+                },
+                "stage": "sync",
+                "done": reused,
+                "total": reused,
+                "percent": 100.0 if reused else None,
+                "rate_per_s": None,
+                "eta_s": None,
+                "reused": reused,
             }},
         )
         return result

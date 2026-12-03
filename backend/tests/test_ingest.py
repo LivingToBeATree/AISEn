@@ -1132,7 +1132,7 @@ def test_incremental_harvest_formats_second_granularity(tmp_path):
     assert result["until"] == "2026-11-29T12:34:56Z"
 
 
-def test_incremental_harvest_replays_pending_changes_after_interruption(tmp_path):
+def test_incremental_harvest_replays_pending_changes_after_interruption(tmp_path, caplog):
     output = tmp_path / "documents.json"
     original = [{
         "title": "Withdrawn",
@@ -1174,15 +1174,30 @@ def test_incremental_harvest_replays_pending_changes_after_interruption(tmp_path
         def ListRecords(self, **params):
             raise AssertionError("pending sync must replay without calling OAI")
 
-    replayed = sync_module.incremental_harvest(
-        output=output,
-        temp_dir=tmp_path / "temp",
-        now=now,
-        sickle_client=NoNetworkClient(),
-    )
+    with caplog.at_level("INFO"):
+        replayed = sync_module.incremental_harvest(
+            output=output,
+            temp_dir=tmp_path / "temp",
+            now=now,
+            sickle_client=NoNetworkClient(),
+        )
 
     assert replayed["deleted_identifiers"] == ["oai:test:delete"]
     assert replayed["state"] == first["state"]
+
+    resume_line = next(
+        record for record in caplog.records
+        if record.getMessage() == "replayed pending incremental OAI sync"
+    )
+    resume_data = resume_line.extra_data
+    assert resume_line.event == "resume"
+    assert resume_data["stage"] == "sync"
+    assert resume_data["done"] == 1
+    assert resume_data["total"] == 1
+    assert resume_data["percent"] == 100.0
+    assert resume_data["rate_per_s"] is None
+    assert resume_data["eta_s"] is None
+    assert resume_data["reused"] == 1
     assert json.loads(output.read_text(encoding="utf-8")) == []
     journal_items, _ = journal._read_journal(
         paths.harvest_paths(tmp_path / "temp")["journal"]
