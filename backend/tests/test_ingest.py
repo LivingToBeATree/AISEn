@@ -3668,6 +3668,30 @@ def test_unreadable_corpus_accounts_for_every_discarded_journal_record(
     assert journal_path.read_text(encoding="utf-8") == ""
 
 
+def test_progress_reporter_heartbeat_runs_during_a_blocked_iterator(caplog):
+    import time
+
+    progress = reporting.ProgressReporter(
+        "test", total=10, interval_s=0.03, message="blocked iterator progress"
+    )
+
+    def blocked_items():
+        time.sleep(0.12)
+        yield "record"
+
+    with caplog.at_level("INFO"):
+        assert list(progress.iterate(
+            blocked_items(), lambda: (0, {"kept": 0})
+        )) == ["record"]
+
+    lines = [
+        record for record in caplog.records
+        if record.getMessage() == "blocked iterator progress"
+    ]
+    assert len(lines) >= 2
+    assert all(record.extra_data["stage"] == "test" for record in lines)
+
+
 def test_progress_reporter_emits_recurring_wall_clock_updates(monkeypatch, caplog):
     ticks = iter([0.0, 4.9, 5.0, 9.9, 10.0])
     monkeypatch.setattr(reporting.time, "monotonic", lambda: next(ticks))
