@@ -42,8 +42,10 @@ def _event_name(record: logging.LogRecord) -> str:
     explicit = getattr(record, "event", None)
     if explicit:
         return str(explicit)
-    token = re.sub(r"[^a-z0-9]+", "_", record.getMessage().strip().lower()).strip("_")
-    return token[:80] or "log_message"
+    # Never derive schema from prose: wording edits must not rename events.
+    # Call sites with a meaningful event should pass an explicit event field;
+    # the stable fallback groups remaining messages by logger and severity.
+    return f"{_service_name(record.name)}_{record.levelname.lower()}"
 
 def _timestamp(record: logging.LogRecord) -> str:
     return datetime.fromtimestamp(record.created, timezone.utc).isoformat(timespec="milliseconds")
