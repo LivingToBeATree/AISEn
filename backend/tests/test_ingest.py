@@ -2543,6 +2543,24 @@ def test_failed_run_does_not_touch_history(tmp_path, monkeypatch, caplog):
         ),
     )
 
+    class LockThatChecksFailureMarker:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, traceback):
+            if exc_type is not None:
+                marker = json.loads(
+                    (tmp_path / "ingest_in_progress.json").read_text(
+                        encoding="utf-8"
+                    )
+                )
+                assert marker["status"] == "failed"
+            return False
+
+    monkeypatch.setattr(
+        ingest, "ingest_lock", lambda: LockThatChecksFailureMarker()
+    )
+
     def boom(**kwargs):
         raise TypeError("sequence item 1: expected str instance, NoneType found")
 
