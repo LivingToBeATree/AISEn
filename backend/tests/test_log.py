@@ -48,7 +48,7 @@ def test_json_uses_explicit_event_name():
 def test_json_uses_stable_fallback_event_when_not_supplied():
     first = json.loads(JsonFormatter().format(make_record("Harvest: 50% complete!")))
     second = json.loads(JsonFormatter().format(make_record("Harvest finished")))
-    assert first["event"] == "ingest_info"
+    assert first["event"] == "ingest_make_record"
     assert second["event"] == first["event"]
 
 
