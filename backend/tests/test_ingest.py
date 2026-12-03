@@ -3651,3 +3651,41 @@ def test_progress_reporter_emits_recurring_wall_clock_updates(monkeypatch, caplo
     ]
     assert len(lines) == 2
     assert [record.extra_data["done"] for record in lines] == [2, 4]
+
+
+
+def test_journal_replacement_accounts_for_old_records_absent_from_corpus(
+    tmp_path, caplog
+):
+    output = tmp_path / "documents.json"
+    journal_path = tmp_path / "harvest.jsonl"
+    old_journal = [
+        {"_identifier": "oai:test:kept", "title": "Old version"},
+        {"_identifier": "oai:test:withdrawn", "title": "Withdrawn"},
+        {"title": "No stable ID"},
+    ]
+    journal_path.write_text(
+        chr(10).join(json.dumps(item) for item in old_journal) + chr(10),
+        encoding="utf-8",
+    )
+    output.write_text(
+        json.dumps([_corpus_item("Current version", "oai:test:kept")]),
+        encoding="utf-8",
+    )
+
+    with caplog.at_level("INFO"):
+        harvest_module._rebuild_journal_from_corpus(output, journal_path)
+
+    replacement = next(
+        record for record in caplog.records
+        if record.getMessage() == "harvest journal replacement complete"
+    )
+    data = replacement.extra_data
+    assert data["scanned"] == 3
+    assert data["kept"] == 1
+    assert data["dropped"] == {
+        "absent_from_corpus": 1,
+        "missing_identifier": 1,
+    }
+    assert data["dropped_total"] == 2
+    assert data["scanned"] == data["kept"] + data["dropped_total"]

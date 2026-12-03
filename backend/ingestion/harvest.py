@@ -222,6 +222,37 @@ def _rebuild_journal_from_corpus(out: Path, journal: Path) -> tuple[int, int, bo
     _write(journal, "".join(line + chr(10) for line in lines))
 
     if readable:
+        # The old journal is also a scanned input to this replacement. Count
+        # entries that no longer exist in the current corpus (withdrawn or
+        # otherwise excluded) instead of treating them as silently overwritten.
+        current_identifiers = {
+            str(item.get("oai_identifier") or "").strip()
+            for item in known
+        }
+        old_journal_dropped = dict(previous_journal_stats.get("dropped") or {})
+        old_journal_kept = 0
+        for old_item in existing:
+            identifier = str(old_item.get("oai_identifier") or "").strip()
+            if not identifier:
+                old_journal_dropped["missing_identifier"] = (
+                    old_journal_dropped.get("missing_identifier", 0) + 1
+                )
+            elif identifier in current_identifiers:
+                old_journal_kept += 1
+            else:
+                old_journal_dropped["absent_from_corpus"] = (
+                    old_journal_dropped.get("absent_from_corpus", 0) + 1
+                )
+        log.info(
+            "harvest journal replacement complete",
+            extra={"extra_data": {
+                "stage": "harvest_journal_replacement",
+                "scanned": int(previous_journal_stats.get("scanned") or 0),
+                "kept": old_journal_kept,
+                "dropped": old_journal_dropped,
+                "dropped_total": sum(old_journal_dropped.values()),
+            }},
+        )
         log.info(
             "harvest journal rebuild complete",
             extra={"extra_data": {
