@@ -22,6 +22,7 @@ the CLI flags below still win over them.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import logging
 import sys
 import time
@@ -157,267 +158,274 @@ def main(argv: Sequence[str] | None = None) -> int:
         stage_durations[name] = duration
         return duration
 
+    @contextmanager
+    def tracked_ingest_lock():
+        with ingest_lock():
+            begin_run(started_at=started_at, stage=stage)
+            with preserve_failed_run_marker(
+                started_at=started_at, stage=lambda: stage
+            ):
+                yield
+
     try:
         if args.sync:
             _validate_sync_paths(args.json, args.db)
 
-        with ingest_lock():
-            begin_run(started_at=started_at, stage=stage)
-            with preserve_failed_run_marker(started_at=started_at, stage=lambda: stage):
-                if args.all or args.harvest:
-                    stage = "harvest"
-                    set_run_stage(started_at=started_at, stage=stage)
-                    stage_started = time.monotonic()
-                    log.info(
-                        "ingest start",
-                        extra={"event": "ingest_started", "extra_data": {"stage": "harvest", "target": args.target, "endpoint": args.endpoint}},
-                    )
-                    before = _resume_snapshot()
-                    if before:
-                        resume_from = before
-                    harvest_stats: dict[str, object] = {}
-                    counts["records"] = len(
-                        harvest(
-                            target=args.target,
-                            endpoint=args.endpoint,
-                            output=args.json,
-                            progress_every=args.progress_every,
-                            fresh=args.fresh,
-                            stats=harvest_stats,
-                        )
-                    )
-                    counts["skipped"] = int(harvest_stats.get("skipped") or 0)
-                    counts["records_scanned"] = int(harvest_stats.get("scanned") or 0)
-                    counts["records_kept"] = int(harvest_stats.get("kept") or counts["records"] or 0)
-                    counts["records_dropped"] = dict(harvest_stats.get("dropped") or {})
-                    counts["dropped_total"] = int(
-                        harvest_stats.get("dropped_total")
-                        if harvest_stats.get("dropped_total") is not None
-                        else sum(counts["records_dropped"].values())
-                    )
-                    duration = finish_stage("harvest")
-                    log.info(
-                        "stage complete",
-                        extra={"event": "stage_completed", "extra_data": {
-                            "stage": "harvest",
-                            "records": counts["records"],
-                            "scanned": counts["records_scanned"],
-                            "kept": counts["records_kept"],
-                            "dropped": counts["records_dropped"],
-                            "dropped_total": counts["dropped_total"],
-                            "skipped": counts["skipped"],
-                            "status": "ok",
-                            "duration_s": duration,
-                        }},
-                    )
-                if args.all or args.index:
-                    stage = "index"
-                    set_run_stage(started_at=started_at, stage=stage)
-                    stage_started = time.monotonic()
-                    log.info(
-                        "stage start",
-                        extra={"event": "stage_started", "extra_data": {"stage": "index", "source": args.json, "db": args.db}},
-                    )
-                    index_stats: dict[str, object] = {}
-                    counts["documents"] = build_index(
-                        json_path=args.json,
-                        db_path=args.db,
-                        embed_chunk_size=args.embed_chunk_size,
-                        fresh=args.fresh,
-                        stats=index_stats,
-                    )
-                    if "device" in index_stats:
-                        counts["device"] = index_stats["device"]
-                    counts["corpus_hash"] = index_stats.get("corpus_hash")
-                    counts["added"] = int(index_stats.get("added") or 0)
-                    duration = finish_stage("index")
-                    log.info(
-                        "stage complete",
-                        extra={"event": "stage_completed", "extra_data": {
-                            "stage": "index",
-                            "documents": counts["documents"],
-                            "status": "ok",
-                            "duration_s": duration,
-                        }},
-                    )
-                if args.upsert:
-                    stage = "upsert"
-                    set_run_stage(started_at=started_at, stage=stage)
-                    stage_started = time.monotonic()
-                    log.info(
-                        "stage start",
-                        extra={"event": "stage_started", "extra_data": {"stage": "upsert", "source": args.json, "db": args.db}},
-                    )
-                    upsert_stats: dict[str, object] = {}
-                    counts["documents_updated"] = upsert_index(
-                        json_path=args.json,
-                        db_path=args.db,
-                        embed_chunk_size=args.embed_chunk_size,
-                        stats=upsert_stats,
-                    )
-                    counts["documents"] = int(upsert_stats.get("documents") or 0)
-                    counts["documents_unchanged"] = int(upsert_stats.get("unchanged") or 0)
-                    counts["documents_reembedded"] = int(upsert_stats.get("reembedded") or 0)
-                    counts["documents_metadata_updated"] = int(
-                        upsert_stats.get("metadata_updated") or 0
-                    )
-                    counts["added"] = int(upsert_stats.get("added") or 0)
-                    if "device" in upsert_stats:
-                        counts["device"] = upsert_stats["device"]
-                    counts["corpus_hash"] = upsert_stats.get("corpus_hash")
-                    log.info(
-                        "stage complete",
-                        extra={"event": "stage_completed", "extra_data": {
-                            "stage": "upsert",
-                            "updated": counts["documents_updated"],
-                            "reembedded": counts["documents_reembedded"],
-                            "metadata_updated": counts["documents_metadata_updated"],
-                            "unchanged": counts["documents_unchanged"],
-                            "documents": counts["documents"],
-                            "status": "ok",
-                            "duration_s": finish_stage("upsert"),
-                        }},
-                    )
-                if args.sync:
-                    stage = "sync"
-                    set_run_stage(started_at=started_at, stage=stage)
-                    stage_started = time.monotonic()
-                    log.info(
-                        "stage start",
-                        extra={"event": "stage_started", "extra_data": {"stage": "sync", "source": args.json, "db": args.db}},
-                    )
-                    harvest_stats: dict[str, object] = {}
-                    sync_result = incremental_harvest(
+        with tracked_ingest_lock():
+            if args.all or args.harvest:
+                stage = "harvest"
+                set_run_stage(started_at=started_at, stage=stage)
+                stage_started = time.monotonic()
+                log.info(
+                    "ingest start",
+                    extra={"event": "ingest_started", "extra_data": {"stage": "harvest", "target": args.target, "endpoint": args.endpoint}},
+                )
+                before = _resume_snapshot()
+                if before:
+                    resume_from = before
+                harvest_stats: dict[str, object] = {}
+                counts["records"] = len(
+                    harvest(
+                        target=args.target,
                         endpoint=args.endpoint,
                         output=args.json,
+                        progress_every=args.progress_every,
+                        fresh=args.fresh,
                         stats=harvest_stats,
                     )
-
-                    upsert_stats: dict[str, object] = {}
-                    upsert_index(
-                        json_path=args.json,
-                        db_path=args.db,
-                        embed_chunk_size=args.embed_chunk_size,
-                        stats=upsert_stats,
-                    )
-                    deleted_from_index = delete_index_records(
-                        sync_result["deleted_identifiers"],
-                        db_path=args.db,
-                    )
-
-                    # Advance the cursor last: a failure in harvest, upsert, or
-                    # deletion leaves the old window in place for a safe retry.
-                    save_incremental_sync_state(sync_result["state"])
-                    _clear_sync_failure()
-
-                    counts["records_seen"] = int(sync_result["records_seen"])
-                    counts["records_scanned"] = int(sync_result.get("scanned") or counts["records_seen"])
-                    counts["tombstones"] = int(sync_result.get("tombstones") or 0)
-                    counts["invalid"] = int(sync_result.get("invalid") or 0)
-                    dropped_by_reason = sync_result.get("dropped")
-                    if dropped_by_reason is None:
-                        dropped_by_reason = {
-                            reason: count
-                            for reason, count in (
-                                ("deleted", counts["tombstones"]),
-                                ("unsuitable", counts["invalid"]),
-                            )
-                            if count
-                        }
-                    counts["records_dropped"] = dict(dropped_by_reason)
-                    counts["dropped_total"] = int(
-                        sync_result.get("dropped_total")
-                        if sync_result.get("dropped_total") is not None
-                        else sum(counts["records_dropped"].values())
-                    )
-                    counts["records_kept"] = int(
-                        sync_result.get("records_kept")
-                        if sync_result.get("records_kept") is not None
-                        else max(0, counts["records_scanned"] - counts["dropped_total"])
-                    )
-                    counts["records_added"] = int(sync_result["records_added"])
-                    # The rows the accompanying upsert actually inserted, which is
-                    # the same definition as every other stage's `added`: a record
-                    # already in the collection was updated, not added.
-                    counts["added"] = int(upsert_stats.get("added") or 0)
-                    counts["records_removed"] = int(sync_result["records_removed"])
-                    counts["tombstones"] = int(sync_result["tombstones"])
-                    counts["invalid"] = int(sync_result["invalid"])
-                    counts["skipped"] = int(sync_result.get("skipped") or 0)
-                    counts["documents_updated"] = int(upsert_stats.get("updated") or 0)
-                    counts["documents_reembedded"] = int(upsert_stats.get("reembedded") or 0)
-                    counts["documents_metadata_updated"] = int(
-                        upsert_stats.get("metadata_updated") or 0
-                    )
-                    counts["documents_unchanged"] = int(upsert_stats.get("unchanged") or 0)
-                    counts["documents_deleted_from_index"] = deleted_from_index
-                    counts["documents"] = max(
-                        0,
-                        int(upsert_stats.get("documents") or 0) - deleted_from_index,
-                    )
-                    if "device" in upsert_stats:
-                        counts["device"] = upsert_stats["device"]
-                    counts["corpus_hash"] = upsert_stats.get("corpus_hash")
-                    log.info(
-                        "stage complete",
-                        extra={"event": "stage_completed", "extra_data": {
-                            "stage": "sync",
-                            "from": sync_result["from"],
-                            "until": sync_result["until"],
-                            "records_seen": counts["records_seen"],
-                            "scanned": counts["records_scanned"],
-                            "kept": counts["records_kept"],
-                            "dropped": counts["records_dropped"],
-                            "dropped_total": counts["dropped_total"],
-                            "skipped": counts["skipped"],
-                            "added": counts["records_added"],
-                            "removed": counts["records_removed"],
-                            "updated": counts["documents_updated"],
-                            "unchanged": counts["documents_unchanged"],
-                            "documents": counts["documents"],
-                            "status": "ok",
-                            "duration_s": finish_stage("sync"),
-                        }},
-                    )
-                if args.all:
-                    # A full harvest and index supersede any interrupted incremental
-                    # change set. The next --sync starts a fresh, safe overlap scan.
-                    reset_incremental_sync_state()
-
-                if args.query:
-                    stage = "query"
-                    set_run_stage(started_at=started_at, stage=stage)
-                    stage_started = time.monotonic()
-                    results = query_demo(
-                        args.query, db_path=args.db, min_similarity=args.min_similarity
-                    )
-                    for item in results:
-                        print(f"[{item['peringkat']}] {item['skor']:.4f}  {item['judul']}")
-                    if not results:
-                        print(
-                            f"No document reached similarity >= {args.min_similarity:.2f}.",
-                            file=sys.stderr,
-                        )
-                    log.info("stage complete", extra={"event": "stage_completed", "extra_data": {
-                        "stage": "query",
-                        "status": "ok",
-                        "duration_s": finish_stage("query"),
-                    }})
-
-                # Persist the successful run and clear its marker before releasing
-                # the ingestion lock, so another process cannot mistake this run
-                # for an interrupted one or overwrite its marker.
-                run_duration = elapsed()
-                counts["stage_durations_s"] = stage_durations
-                _write_run_summary(
-                    status="ok",
-                    stage=stage,
-                    started_at=started_at,
-                    duration_s=run_duration,
-                    counts=counts,
-                    resume_from=resume_from,
                 )
-                finish_run()
+                counts["skipped"] = int(harvest_stats.get("skipped") or 0)
+                counts["records_scanned"] = int(harvest_stats.get("scanned") or 0)
+                counts["records_kept"] = int(harvest_stats.get("kept") or counts["records"] or 0)
+                counts["records_dropped"] = dict(harvest_stats.get("dropped") or {})
+                counts["dropped_total"] = int(
+                    harvest_stats.get("dropped_total")
+                    if harvest_stats.get("dropped_total") is not None
+                    else sum(counts["records_dropped"].values())
+                )
+                duration = finish_stage("harvest")
+                log.info(
+                    "stage complete",
+                    extra={"event": "stage_completed", "extra_data": {
+                        "stage": "harvest",
+                        "records": counts["records"],
+                        "scanned": counts["records_scanned"],
+                        "kept": counts["records_kept"],
+                        "dropped": counts["records_dropped"],
+                        "dropped_total": counts["dropped_total"],
+                        "skipped": counts["skipped"],
+                        "status": "ok",
+                        "duration_s": duration,
+                    }},
+                )
+            if args.all or args.index:
+                stage = "index"
+                set_run_stage(started_at=started_at, stage=stage)
+                stage_started = time.monotonic()
+                log.info(
+                    "stage start",
+                    extra={"event": "stage_started", "extra_data": {"stage": "index", "source": args.json, "db": args.db}},
+                )
+                index_stats: dict[str, object] = {}
+                counts["documents"] = build_index(
+                    json_path=args.json,
+                    db_path=args.db,
+                    embed_chunk_size=args.embed_chunk_size,
+                    fresh=args.fresh,
+                    stats=index_stats,
+                )
+                if "device" in index_stats:
+                    counts["device"] = index_stats["device"]
+                counts["corpus_hash"] = index_stats.get("corpus_hash")
+                counts["added"] = int(index_stats.get("added") or 0)
+                duration = finish_stage("index")
+                log.info(
+                    "stage complete",
+                    extra={"event": "stage_completed", "extra_data": {
+                        "stage": "index",
+                        "documents": counts["documents"],
+                        "status": "ok",
+                        "duration_s": duration,
+                    }},
+                )
+            if args.upsert:
+                stage = "upsert"
+                set_run_stage(started_at=started_at, stage=stage)
+                stage_started = time.monotonic()
+                log.info(
+                    "stage start",
+                    extra={"event": "stage_started", "extra_data": {"stage": "upsert", "source": args.json, "db": args.db}},
+                )
+                upsert_stats: dict[str, object] = {}
+                counts["documents_updated"] = upsert_index(
+                    json_path=args.json,
+                    db_path=args.db,
+                    embed_chunk_size=args.embed_chunk_size,
+                    stats=upsert_stats,
+                )
+                counts["documents"] = int(upsert_stats.get("documents") or 0)
+                counts["documents_unchanged"] = int(upsert_stats.get("unchanged") or 0)
+                counts["documents_reembedded"] = int(upsert_stats.get("reembedded") or 0)
+                counts["documents_metadata_updated"] = int(
+                    upsert_stats.get("metadata_updated") or 0
+                )
+                counts["added"] = int(upsert_stats.get("added") or 0)
+                if "device" in upsert_stats:
+                    counts["device"] = upsert_stats["device"]
+                counts["corpus_hash"] = upsert_stats.get("corpus_hash")
+                log.info(
+                    "stage complete",
+                    extra={"event": "stage_completed", "extra_data": {
+                        "stage": "upsert",
+                        "updated": counts["documents_updated"],
+                        "reembedded": counts["documents_reembedded"],
+                        "metadata_updated": counts["documents_metadata_updated"],
+                        "unchanged": counts["documents_unchanged"],
+                        "documents": counts["documents"],
+                        "status": "ok",
+                        "duration_s": finish_stage("upsert"),
+                    }},
+                )
+            if args.sync:
+                stage = "sync"
+                set_run_stage(started_at=started_at, stage=stage)
+                stage_started = time.monotonic()
+                log.info(
+                    "stage start",
+                    extra={"event": "stage_started", "extra_data": {"stage": "sync", "source": args.json, "db": args.db}},
+                )
+                harvest_stats: dict[str, object] = {}
+                sync_result = incremental_harvest(
+                    endpoint=args.endpoint,
+                    output=args.json,
+                    stats=harvest_stats,
+                )
+
+                upsert_stats: dict[str, object] = {}
+                upsert_index(
+                    json_path=args.json,
+                    db_path=args.db,
+                    embed_chunk_size=args.embed_chunk_size,
+                    stats=upsert_stats,
+                )
+                deleted_from_index = delete_index_records(
+                    sync_result["deleted_identifiers"],
+                    db_path=args.db,
+                )
+
+                # Advance the cursor last: a failure in harvest, upsert, or
+                # deletion leaves the old window in place for a safe retry.
+                save_incremental_sync_state(sync_result["state"])
+                _clear_sync_failure()
+
+                counts["records_seen"] = int(sync_result["records_seen"])
+                counts["records_scanned"] = int(sync_result.get("scanned") or counts["records_seen"])
+                counts["tombstones"] = int(sync_result.get("tombstones") or 0)
+                counts["invalid"] = int(sync_result.get("invalid") or 0)
+                dropped_by_reason = sync_result.get("dropped")
+                if dropped_by_reason is None:
+                    dropped_by_reason = {
+                        reason: count
+                        for reason, count in (
+                            ("deleted", counts["tombstones"]),
+                            ("unsuitable", counts["invalid"]),
+                        )
+                        if count
+                    }
+                counts["records_dropped"] = dict(dropped_by_reason)
+                counts["dropped_total"] = int(
+                    sync_result.get("dropped_total")
+                    if sync_result.get("dropped_total") is not None
+                    else sum(counts["records_dropped"].values())
+                )
+                counts["records_kept"] = int(
+                    sync_result.get("records_kept")
+                    if sync_result.get("records_kept") is not None
+                    else max(0, counts["records_scanned"] - counts["dropped_total"])
+                )
+                counts["records_added"] = int(sync_result["records_added"])
+                # The rows the accompanying upsert actually inserted, which is
+                # the same definition as every other stage's `added`: a record
+                # already in the collection was updated, not added.
+                counts["added"] = int(upsert_stats.get("added") or 0)
+                counts["records_removed"] = int(sync_result["records_removed"])
+                counts["tombstones"] = int(sync_result["tombstones"])
+                counts["invalid"] = int(sync_result["invalid"])
+                counts["skipped"] = int(sync_result.get("skipped") or 0)
+                counts["documents_updated"] = int(upsert_stats.get("updated") or 0)
+                counts["documents_reembedded"] = int(upsert_stats.get("reembedded") or 0)
+                counts["documents_metadata_updated"] = int(
+                    upsert_stats.get("metadata_updated") or 0
+                )
+                counts["documents_unchanged"] = int(upsert_stats.get("unchanged") or 0)
+                counts["documents_deleted_from_index"] = deleted_from_index
+                counts["documents"] = max(
+                    0,
+                    int(upsert_stats.get("documents") or 0) - deleted_from_index,
+                )
+                if "device" in upsert_stats:
+                    counts["device"] = upsert_stats["device"]
+                counts["corpus_hash"] = upsert_stats.get("corpus_hash")
+                log.info(
+                    "stage complete",
+                    extra={"event": "stage_completed", "extra_data": {
+                        "stage": "sync",
+                        "from": sync_result["from"],
+                        "until": sync_result["until"],
+                        "records_seen": counts["records_seen"],
+                        "scanned": counts["records_scanned"],
+                        "kept": counts["records_kept"],
+                        "dropped": counts["records_dropped"],
+                        "dropped_total": counts["dropped_total"],
+                        "skipped": counts["skipped"],
+                        "added": counts["records_added"],
+                        "removed": counts["records_removed"],
+                        "updated": counts["documents_updated"],
+                        "unchanged": counts["documents_unchanged"],
+                        "documents": counts["documents"],
+                        "status": "ok",
+                        "duration_s": finish_stage("sync"),
+                    }},
+                )
+            if args.all:
+                # A full harvest and index supersede any interrupted incremental
+                # change set. The next --sync starts a fresh, safe overlap scan.
+                reset_incremental_sync_state()
+
+            if args.query:
+                stage = "query"
+                set_run_stage(started_at=started_at, stage=stage)
+                stage_started = time.monotonic()
+                results = query_demo(
+                    args.query, db_path=args.db, min_similarity=args.min_similarity
+                )
+                for item in results:
+                    print(f"[{item['peringkat']}] {item['skor']:.4f}  {item['judul']}")
+                if not results:
+                    print(
+                        f"No document reached similarity >= {args.min_similarity:.2f}.",
+                        file=sys.stderr,
+                    )
+                log.info("stage complete", extra={"event": "stage_completed", "extra_data": {
+                    "stage": "query",
+                    "status": "ok",
+                    "duration_s": finish_stage("query"),
+                }})
+
+            # Persist the successful run and clear its marker before releasing
+            # the ingestion lock, so another process cannot mistake this run
+            # for an interrupted one or overwrite its marker.
+            run_duration = elapsed()
+            counts["stage_durations_s"] = stage_durations
+            _write_run_summary(
+                status="ok",
+                stage=stage,
+                started_at=started_at,
+                duration_s=run_duration,
+                counts=counts,
+                resume_from=resume_from,
+            )
+            finish_run()
     except IngestLocked as error:
         log.error("INGEST REFUSED", extra={"event": "ingest_refused", "extra_data": {"reason": str(error)}})
         return 2
