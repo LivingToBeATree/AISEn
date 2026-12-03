@@ -402,6 +402,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "status": "ok",
                     "duration_s": finish_stage("query"),
                 }})
+
+            # Persist the successful run and clear its marker before releasing
+            # the ingestion lock, so another process cannot mistake this run
+            # for an interrupted one or overwrite its marker.
+            run_duration = elapsed()
+            counts["stage_durations_s"] = stage_durations
+            _write_run_summary(
+                status="ok",
+                stage=stage,
+                started_at=started_at,
+                duration_s=run_duration,
+                counts=counts,
+                resume_from=resume_from,
+            )
+            finish_run()
     except IngestLocked as error:
         log.error("INGEST REFUSED", extra={"event": "ingest_refused", "extra_data": {"reason": str(error)}})
         return 2
@@ -458,17 +473,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         # half-finished run as if it were data.
         return 1
 
-    run_duration = elapsed()
-    counts["stage_durations_s"] = stage_durations
-    _write_run_summary(
-        status="ok",
-        stage=stage,
-        started_at=started_at,
-        duration_s=run_duration,
-        counts=counts,
-        resume_from=resume_from,
-    )
-    finish_run()
     log.info(
         "ingest complete",
         extra={"event": "ingest_completed", "extra_data": {
