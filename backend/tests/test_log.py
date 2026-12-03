@@ -107,7 +107,28 @@ def test_text_uses_same_frame_and_flattens_nested_data():
     assert "done=12" in line
     assert "dropped.deleted=2" in line
     assert "dropped.duplicate=1" in line
-    assert "\\n" not in line
+    assert "\n" not in line
+
+
+def test_text_formatter_collapses_actual_message_newlines():
+    line = TextFormatter().format(make_record("first line\nsecond line"))
+
+    assert "first line second line" in line
+    assert "\n" not in line
+
+
+def test_text_formatter_separates_traceback_with_an_actual_newline():
+    import sys
+
+    try:
+        raise ValueError("broken record")
+    except ValueError:
+        record = make_record("Ingestion failed")
+        record.exc_info = sys.exc_info()
+
+    line = TextFormatter().format(record)
+
+    assert "\nTraceback (most recent call last):" in line
 
 
 def test_text_encodes_values_without_losing_types():
