@@ -104,8 +104,16 @@ def _read_journal(
     bytes_read = 0
     records_scanned = 0
     dropped: dict[str, int] = {}
+    def read_snapshot() -> tuple[int, dict[str, object]]:
+        return records_scanned, {
+            "kept": len(items),
+            "dropped": dropped.copy(),
+            "dropped_total": sum(dropped.values()),
+            "bytes_read": bytes_read,
+        }
+
     with handle:
-        for line in handle:
+        for line in progress.iterate(handle, read_snapshot):
             bytes_read += len(line.encode("utf-8"))
             stripped = line.strip()
             if not stripped:
@@ -181,7 +189,14 @@ def _write_harvest_journal_snapshot(
     progress = ProgressReporter(
         "journal_snapshot", total=len(items), message="journal snapshot progress"
     )
-    for position, item in enumerate(items, start=1):
+    snapshot_done = 0
+
+    def snapshot_progress() -> tuple[int, dict[str, object]]:
+        return snapshot_done, {"records_written": snapshot_done}
+
+    for position, item in progress.iterate(
+        enumerate(items, start=1), snapshot_progress
+    ):
         identifier = str(item.get("oai_identifier") or "").strip()
         if not identifier:
             raise ValueError(
@@ -191,5 +206,6 @@ def _write_harvest_journal_snapshot(
         payload = dict(item)
         payload["_identifier"] = identifier
         lines.append(json.dumps(payload, ensure_ascii=False))
+        snapshot_done = position
         progress.report(position, extra={"records_written": position})
     _write(journal, "".join(line + "\n" for line in lines))
