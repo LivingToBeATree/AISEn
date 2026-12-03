@@ -2563,6 +2563,12 @@ def test_failed_run_does_not_touch_history(tmp_path, monkeypatch, caplog):
     # A failure must not be appended: /ready reads the last line as the state of
     # the data, and a failed run produced none.
     assert not (tmp_path / "history.json").exists()
+    run_marker = json.loads(
+        (tmp_path / "ingest_in_progress.json").read_text(encoding="utf-8")
+    )
+    assert run_marker["status"] == "failed"
+    assert run_marker["stage"] == "harvest"
+    assert run_marker["error"].startswith("TypeError: sequence item 1")
 
 
 def test_successful_run_records_what_it_resumed_from(tmp_path, monkeypatch):
@@ -2618,6 +2624,7 @@ def test_fresh_run_records_no_resume_state(tmp_path, monkeypatch):
 
     entry = json.loads((data_dir / "history.json").read_text(encoding="utf-8"))
     assert entry["resume_from"] is None
+    assert not (data_dir / "ingest_in_progress.json").exists()
 
 
 # ---------- query demo ----------
