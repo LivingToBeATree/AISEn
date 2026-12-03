@@ -165,13 +165,24 @@ def begin_run(*, started_at: str, stage: str) -> None:
     except (OSError, ValueError):
         previous = None
     if isinstance(previous, dict):
+        previous_status = str(previous.get("status", "running"))
+        incomplete = previous_status == "running"
         log = logging.getLogger("aisen.ingest")
         log.warning(
-            "previous ingestion run did not complete",
-            extra={"event": "ingest_previous_run_incomplete", "extra_data": {
+            (
+                "previous ingestion run did not complete"
+                if incomplete
+                else "previous ingestion run ended unsuccessfully"
+            ),
+            extra={"event": (
+                "ingest_previous_run_incomplete"
+                if incomplete
+                else "ingest_previous_run_failed"
+            ), "extra_data": {
                 "previous_started_at": previous.get("started_at"),
                 "previous_stage": previous.get("stage", "unknown"),
-                "previous_status": previous.get("status", "running"),
+                "previous_status": previous_status,
+                "previous_error": previous.get("error"),
             }},
         )
     _write_run_marker({"status": "running", "started_at": started_at, "stage": stage})
