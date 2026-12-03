@@ -111,21 +111,28 @@ def delete_index_records(
         "sync", total=len(identifiers), message="index deletion progress"
     )
     removed = 0
-    for start in range(0, len(identifiers), batch_size):
-        window = identifiers[start : start + batch_size]
-        ids = [
-            _record_id({"oai_identifier": identifier})
-            for identifier in window
-        ]
-        existing = collection.get(ids=ids, include=[])
-        present_ids = existing.get("ids", [])
-        if present_ids:
-            collection.delete(ids=present_ids)
-            removed += len(present_ids)
-        progress.report(
-            start + len(window),
-            extra={"requested": start + len(window), "deleted": removed},
-        )
+    done = 0
+
+    def deletion_snapshot() -> tuple[int, dict[str, object]]:
+        return done, {"requested": done, "deleted": removed}
+
+    with progress.heartbeat(deletion_snapshot):
+        for start in range(0, len(identifiers), batch_size):
+            window = identifiers[start : start + batch_size]
+            ids = [
+                _record_id({"oai_identifier": identifier})
+                for identifier in window
+            ]
+            existing = collection.get(ids=ids, include=[])
+            present_ids = existing.get("ids", [])
+            if present_ids:
+                collection.delete(ids=present_ids)
+                removed += len(present_ids)
+            done = start + len(window)
+            progress.report(
+                done,
+                extra={"requested": done, "deleted": removed},
+            )
     return removed
 
 
@@ -731,43 +738,61 @@ def upsert_index(
     compare_progress = ProgressReporter(
         "upsert", total=len(prepared), message="upsert comparison progress"
     )
-    for start in range(0, len(prepared), batch_size):
-        window = prepared[start : start + batch_size]
-        existing = collection.get(
-            ids=[record_id for record_id, _, _ in window],
-            include=["metadatas"],
-        )
-        stored = dict(zip(existing.get("ids", []), existing.get("metadatas", [])))
-        for record_id, document, metadata in window:
-            previous = stored.get(record_id) or {}
-            if previous.get("record_hash") == metadata["record_hash"]:
-                unchanged += 1
-            elif previous.get("content_hash") == metadata["content_hash"]:
-                metadata_only.append((record_id, metadata))
-            else:
-                # `stored` is the truth for "not there before": `previous`
-                # collapses absent records and present-but-empty metadata.
-                if record_id not in stored:
-                    added += 1
-                changed.append((record_id, document, metadata))
-        compare_progress.report(
-            start + len(window),
-            extra={"phase": "compare", "unchanged": unchanged,
-                   "metadata_only": len(metadata_only), "changed": len(changed)},
-        )
+    compare_done = 0
+
+    def compare_snapshot() -> tuple[int, dict[str, object]]:
+        return compare_done, {
+            "phase": "compare",
+            "unchanged": unchanged,
+            "metadata_only": len(metadata_only),
+            "changed": len(changed),
+        }
+
+    with compare_progress.heartbeat(compare_snapshot):
+        for start in range(0, len(prepared), batch_size):
+            window = prepared[start : start + batch_size]
+            existing = collection.get(
+                ids=[record_id for record_id, _, _ in window],
+                include=["metadatas"],
+            )
+            stored = dict(zip(existing.get("ids", []), existing.get("metadatas", [])))
+            for record_id, document, metadata in window:
+                previous = stored.get(record_id) or {}
+                if previous.get("record_hash") == metadata["record_hash"]:
+                    unchanged += 1
+                elif previous.get("content_hash") == metadata["content_hash"]:
+                    metadata_only.append((record_id, metadata))
+                else:
+                    # Stored IDs distinguish absent rows from empty metadata.
+                    if record_id not in stored:
+                        added += 1
+                    changed.append((record_id, document, metadata))
+            compare_done = start + len(window)
+            compare_progress.report(
+                compare_done,
+                extra={"phase": "compare", "unchanged": unchanged,
+                       "metadata_only": len(metadata_only), "changed": len(changed)},
+            )
 
     metadata_progress = ProgressReporter(
         "upsert", total=len(metadata_only), message="upsert metadata progress"
     )
-    for start in range(0, len(metadata_only), batch_size):
-        window = metadata_only[start : start + batch_size]
-        collection.update(
-            ids=[record_id for record_id, _ in window],
-            metadatas=[metadata for _, metadata in window],
-        )
-        metadata_progress.report(
-            start + len(window), extra={"phase": "metadata_update"}
-        )
+    metadata_done = 0
+
+    def metadata_snapshot() -> tuple[int, dict[str, object]]:
+        return metadata_done, {"phase": "metadata_update"}
+
+    with metadata_progress.heartbeat(metadata_snapshot):
+        for start in range(0, len(metadata_only), batch_size):
+            window = metadata_only[start : start + batch_size]
+            collection.update(
+                ids=[record_id for record_id, _ in window],
+                metadatas=[metadata for _, metadata in window],
+            )
+            metadata_done = start + len(window)
+            metadata_progress.report(
+                metadata_done, extra={"phase": "metadata_update"}
+            )
 
     if changed:
         if model is None:
