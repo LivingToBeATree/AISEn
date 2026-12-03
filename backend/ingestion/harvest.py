@@ -142,8 +142,11 @@ def _resume_snapshot() -> dict | None:
         "harvest_resume", total=None,
         message="harvest resume snapshot progress",
     )
+    def resume_snapshot() -> tuple[int, dict[str, object]]:
+        return records, {"bytes_read": bytes_read, "records_read": records}
+
     with handle:
-        for line in handle:
+        for line in progress.iterate(handle, resume_snapshot):
             bytes_read += len(line.encode("utf-8"))
             if line.strip():
                 records += 1
@@ -183,7 +186,18 @@ def _rebuild_journal_from_corpus(out: Path, journal: Path) -> tuple[int, int, bo
     filter_progress = ProgressReporter(
         "harvest", total=len(items), message="harvest journal filter progress"
     )
-    for position, item in enumerate(items, start=1):
+    filter_done = 0
+
+    def filter_snapshot() -> tuple[int, dict[str, object]]:
+        return filter_done, {
+            "kept": len(known),
+            "dropped": dropped.copy(),
+            "dropped_total": sum(dropped.values()),
+        }
+
+    for position, item in filter_progress.iterate(
+        enumerate(items, start=1), filter_snapshot
+    ):
         if not isinstance(item, dict):
             dropped["invalid_entry"] = dropped.get("invalid_entry", 0) + 1
         else:
@@ -195,6 +209,7 @@ def _rebuild_journal_from_corpus(out: Path, journal: Path) -> tuple[int, int, bo
             else:
                 seen.add(identifier)
                 known.append(item)
+        filter_done = position
         filter_progress.report(
             position,
             extra={
@@ -208,10 +223,18 @@ def _rebuild_journal_from_corpus(out: Path, journal: Path) -> tuple[int, int, bo
     write_progress = ProgressReporter(
         "harvest", total=len(known), message="harvest journal rebuild progress"
     )
-    for position, item in enumerate(known, start=1):
+    write_done = 0
+
+    def write_snapshot() -> tuple[int, dict[str, object]]:
+        return write_done, {"kept": write_done, "records_written": write_done}
+
+    for position, item in write_progress.iterate(
+        enumerate(known, start=1), write_snapshot
+    ):
         payload = dict(item)
         payload["_identifier"] = str(item["oai_identifier"]).strip()
         lines.append(json.dumps(payload, ensure_ascii=False))
+        write_done = position
         write_progress.report(
             position, extra={"kept": position, "records_written": position}
         )
@@ -231,7 +254,22 @@ def _rebuild_journal_from_corpus(out: Path, journal: Path) -> tuple[int, int, bo
         }
         old_journal_dropped = dict(previous_journal_stats.get("dropped") or {})
         old_journal_kept = 0
-        for old_item in existing:
+        old_compare_progress = ProgressReporter(
+            "harvest", total=len(existing),
+            message="harvest journal replacement comparison progress",
+        )
+        old_compare_done = 0
+
+        def old_compare_snapshot() -> tuple[int, dict[str, object]]:
+            return old_compare_done, {
+                "kept": old_journal_kept,
+                "dropped": old_journal_dropped.copy(),
+                "dropped_total": sum(old_journal_dropped.values()),
+            }
+
+        for old_position, old_item in old_compare_progress.iterate(
+            enumerate(existing, start=1), old_compare_snapshot
+        ):
             identifier = str(old_item.get("oai_identifier") or "").strip()
             if not identifier:
                 old_journal_dropped["missing_identifier"] = (
@@ -243,6 +281,15 @@ def _rebuild_journal_from_corpus(out: Path, journal: Path) -> tuple[int, int, bo
                 old_journal_dropped["absent_from_corpus"] = (
                     old_journal_dropped.get("absent_from_corpus", 0) + 1
                 )
+            old_compare_done = old_position
+            old_compare_progress.report(
+                old_compare_done,
+                extra={
+                    "kept": old_journal_kept,
+                    "dropped": old_journal_dropped.copy(),
+                    "dropped_total": sum(old_journal_dropped.values()),
+                },
+            )
         log.info(
             "harvest journal replacement complete",
             extra={"extra_data": {
