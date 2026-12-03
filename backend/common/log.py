@@ -82,14 +82,14 @@ class TextFormatter(logging.Formatter):
     """Compact terminal frame with structured data matching JsonFormatter."""
     def format(self, record: logging.LogRecord) -> str:
         head = f"[{_timestamp(record)}] [{record.levelname}] [{_service_name(record.name)}]: "
-        phrase = record.getMessage().replace("\\n", " ")
+        phrase = record.getMessage().replace("\n", " ")
         pairs = [("event", _event_name(record))]
         pairs.extend(_flatten(_record_data(record)))
         if pairs:
             phrase += " | " + ", ".join(f"{k}={_text_value(v)}" for k, v in pairs)
         line = head + phrase
         if record.exc_info:
-            line += "\\n" + self.formatException(record.exc_info)
+            line += "\n" + self.formatException(record.exc_info)
         return line
 
 class JsonFormatter(logging.Formatter):
