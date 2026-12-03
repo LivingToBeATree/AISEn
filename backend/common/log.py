@@ -42,9 +42,10 @@ def _event_name(record: logging.LogRecord) -> str:
     if explicit:
         return str(explicit)
     # Never derive schema from prose: wording edits must not rename events.
-    # Call sites with a meaningful event should pass an explicit event field;
-    # the stable fallback groups remaining messages by logger and severity.
-    return f"{_service_name(record.name)}_{record.levelname.lower()}"
+    # The call-site function is stable across message edits and more specific
+    # than grouping every message from a service under one severity token.
+    function = getattr(record, "funcName", "") or "log"
+    return f"{_service_name(record.name)}_{function.lower()}"
 
 def _timestamp(record: logging.LogRecord) -> str:
     return datetime.fromtimestamp(record.created, timezone.utc).isoformat(timespec="milliseconds")
