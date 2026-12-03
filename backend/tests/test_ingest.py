@@ -3868,3 +3868,28 @@ def test_sync_initial_oai_requests_have_heartbeats(tmp_path, monkeypatch):
         )
     finally:
         logger.removeHandler(handler)
+
+
+def test_journal_read_drops_records_without_any_identity(tmp_path, caplog):
+    journal_path = tmp_path / "harvest.jsonl"
+    journal_path.write_text(
+        json.dumps({"title": "No identity"}) + chr(10)
+        + json.dumps({"title": "URL fallback", "url": "https://example.test/a.pdf"})
+        + chr(10),
+        encoding="utf-8",
+    )
+
+    with caplog.at_level("INFO"):
+        items, seen = journal._read_journal(journal_path)
+
+    complete = next(
+        record for record in caplog.records
+        if record.getMessage() == "journal read complete"
+    )
+    assert len(items) == 1
+    assert items[0]["title"] == "URL fallback"
+    assert seen == {"url:https://example.test/a.pdf"}
+    assert complete.extra_data["scanned"] == 2
+    assert complete.extra_data["kept"] == 1
+    assert complete.extra_data["dropped"] == {"missing_identity": 1}
+    assert complete.extra_data["dropped_total"] == 1
