@@ -169,7 +169,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 stage_started = time.monotonic()
                 log.info(
                     "ingest start",
-                    extra={"extra_data": {"stage": "harvest", "target": args.target, "endpoint": args.endpoint}},
+                    extra={"event": "ingest_started", "extra_data": {"stage": "harvest", "target": args.target, "endpoint": args.endpoint}},
                 )
                 before = _resume_snapshot()
                 if before:
@@ -197,7 +197,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 duration = finish_stage("harvest")
                 log.info(
                     "stage complete",
-                    extra={"extra_data": {
+                    extra={"event": "stage_completed", "extra_data": {
                         "stage": "harvest",
                         "records": counts["records"],
                         "scanned": counts["records_scanned"],
@@ -215,7 +215,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 stage_started = time.monotonic()
                 log.info(
                     "stage start",
-                    extra={"extra_data": {"stage": "index", "source": args.json, "db": args.db}},
+                    extra={"event": "stage_started", "extra_data": {"stage": "index", "source": args.json, "db": args.db}},
                 )
                 index_stats: dict[str, object] = {}
                 counts["documents"] = build_index(
@@ -263,7 +263,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 counts["added"] = int(upsert_stats.get("added") or 0)
                 if "device" in upsert_stats:
                     counts["device"] = upsert_stats["device"]
-                counts["corpus_hash"] = upsert_stats.get("corpus_hash")
                 counts["corpus_hash"] = upsert_stats.get("corpus_hash")
                 log.info(
                     "stage complete",
@@ -398,13 +397,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                         f"No document reached similarity >= {args.min_similarity:.2f}.",
                         file=sys.stderr,
                     )
-                log.info("stage complete", extra={"extra_data": {
+                log.info("stage complete", extra={"event": "stage_completed", "extra_data": {
                     "stage": "query",
                     "status": "ok",
                     "duration_s": finish_stage("query"),
                 }})
     except IngestLocked as error:
-        log.error("INGEST REFUSED", extra={"extra_data": {"reason": str(error)}})
+        log.error("INGEST REFUSED", extra={"event": "ingest_refused", "extra_data": {"reason": str(error)}})
         return 2
     except Exception as error:  # noqa: BLE001 - the last line must state the cause
         blocked_counts: dict[str, object] = {}
@@ -419,7 +418,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             }
             log.error(
                 "OAI SYNC BLOCKED",
-                extra={"extra_data": {
+                extra={"event": "oai_sync_blocked", "extra_data": {
                     "code": "OAI_RECORD_BLOCKED",
                     "error": str(error),
                     **blocked_counts,
@@ -444,7 +443,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         log.error(
             "INGEST FAILED",
-            extra={"extra_data": {
+            extra={"event": "ingest_failed", "extra_data": {
                 "stage": stage,
                 "duration_s": time.monotonic() - stage_started,
                 "run_duration_s": elapsed(),
@@ -472,7 +471,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     finish_run()
     log.info(
         "ingest complete",
-        extra={"extra_data": {
+        extra={"event": "ingest_completed", "extra_data": {
             "run_duration_s": run_duration,
             "stage_durations_s": stage_durations,
             **{name: value for name, value in counts.items() if name != "stage_durations_s"},
