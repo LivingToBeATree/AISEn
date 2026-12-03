@@ -398,9 +398,18 @@ def test_harvest_warns_when_the_rebuild_discards_an_unreadable_corpus(
     assert len(warnings) == 1
     assert warnings[0].levelname == "WARNING"
     assert warnings[0].extra_data == {
+        "stage": "harvest_journal_rebuild",
         "reason": "oai_sync_pending.json",
-        "records": 2,
+        "scanned": 2,
+        "kept": 0,
+        "dropped": {"corpus_unreadable": 2},
+        "dropped_total": 2,
+        "source_readable": False,
     }
+    assert (
+        warnings[0].extra_data["scanned"]
+        == warnings[0].extra_data["kept"] + warnings[0].extra_data["dropped_total"]
+    )
 
 
 def test_harvest_ignoring_a_stale_journal_keeps_the_cursor(tmp_path, monkeypatch):
@@ -2853,7 +2862,17 @@ def test_harvest_fresh_logs_the_discarded_journal(tmp_path, caplog):
         if record.getMessage() == "harvest journal discarded"
     ]
     assert discarded
-    assert discarded[0].extra_data == {"records": 2}
+    assert discarded[0].extra_data == {
+        "stage": "harvest_journal_reset",
+        "scanned": 2,
+        "kept": 0,
+        "dropped": {"fresh_reset": 2},
+        "dropped_total": 2,
+    }
+    assert (
+        discarded[0].extra_data["scanned"]
+        == discarded[0].extra_data["kept"] + discarded[0].extra_data["dropped_total"]
+    )
 
 
 def test_harvest_fresh_without_a_journal_is_silent(tmp_path, caplog):
