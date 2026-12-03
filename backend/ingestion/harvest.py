@@ -248,10 +248,26 @@ def _rebuild_journal_from_corpus(out: Path, journal: Path) -> tuple[int, int, bo
         # The old journal is also a scanned input to this replacement. Count
         # entries that no longer exist in the current corpus (withdrawn or
         # otherwise excluded) instead of treating them as silently overwritten.
-        current_identifiers = {
-            str(item.get("oai_identifier") or "").strip()
-            for item in known
-        }
+        current_identifiers: set[str] = set()
+        current_id_progress = ProgressReporter(
+            "harvest", total=len(known),
+            message="harvest journal current identifier progress",
+        )
+        current_id_done = 0
+
+        def current_id_snapshot() -> tuple[int, dict[str, object]]:
+            return current_id_done, {"identifiers_indexed": current_id_done}
+
+        for position, item in current_id_progress.iterate(
+            enumerate(known, start=1), current_id_snapshot
+        ):
+            current_identifiers.add(
+                str(item.get("oai_identifier") or "").strip()
+            )
+            current_id_done = position
+            current_id_progress.report(
+                position, extra={"identifiers_indexed": position}
+            )
         old_journal_dropped = dict(previous_journal_stats.get("dropped") or {})
         old_journal_kept = 0
         old_compare_progress = ProgressReporter(
