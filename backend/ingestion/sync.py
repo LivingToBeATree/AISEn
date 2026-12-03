@@ -39,8 +39,16 @@ def _merge_oai_changes(
     position_progress = ProgressReporter(
         "sync", total=len(existing_items), message="sync merge preparation progress"
     )
-    for index, item in enumerate(existing_items, start=1):
+    position_done = 0
+
+    def position_snapshot() -> tuple[int, dict[str, object]]:
+        return position_done, {"records_indexed": position_done}
+
+    for index, item in position_progress.iterate(
+        enumerate(existing_items, start=1), position_snapshot
+    ):
         positions[str(item.get("oai_identifier") or "").strip()] = index - 1
+        position_done = index
         position_progress.report(index, extra={"records_indexed": index})
     merged = list(existing_items)
     added = 0
@@ -48,7 +56,14 @@ def _merge_oai_changes(
     merge_progress = ProgressReporter(
         "sync", total=len(changes), message="sync merge progress"
     )
-    for index, (identifier, item) in enumerate(changes.items(), start=1):
+    merge_done = 0
+
+    def merge_snapshot() -> tuple[int, dict[str, object]]:
+        return merge_done, {"changes_applied": merge_done}
+
+    for index, (identifier, item) in merge_progress.iterate(
+        enumerate(changes.items(), start=1), merge_snapshot
+    ):
         position = positions.get(identifier)
         if item is None:
             if position is not None:
@@ -58,15 +73,24 @@ def _merge_oai_changes(
             added += 1
         else:
             merged[position] = item
+        merge_done = index
         merge_progress.report(index, extra={"changes_applied": index})
     if removed:
         filtered: list[dict] = []
         removal_progress = ProgressReporter(
             "sync", total=len(merged), message="sync deletion merge progress"
         )
-        for position, item in enumerate(merged, start=1):
+        removal_done = 0
+
+        def removal_snapshot() -> tuple[int, dict[str, object]]:
+            return removal_done, {"records_kept": len(filtered)}
+
+        for position, item in removal_progress.iterate(
+            enumerate(merged, start=1), removal_snapshot
+        ):
             if str(item.get("oai_identifier") or "").strip() not in removed:
                 filtered.append(item)
+            removal_done = position
             removal_progress.report(position, extra={"records_kept": len(filtered)})
         merged = filtered
     return merged, added, len(removed)
@@ -129,7 +153,14 @@ def incremental_harvest(
     position_progress = ProgressReporter(
         "sync", total=len(existing_items), message="sync baseline indexing progress"
     )
-    for position, item in enumerate(existing_items):
+    position_done = 0
+
+    def baseline_position_snapshot() -> tuple[int, dict[str, object]]:
+        return position_done, {"records_indexed": position_done}
+
+    for position, item in position_progress.iterate(
+        enumerate(existing_items), baseline_position_snapshot
+    ):
         if not isinstance(item, dict):
             raise ValueError(f"Record {position} in {output} is not a JSON object.")
         identifier = str(item.get("oai_identifier") or "").strip()
@@ -143,6 +174,7 @@ def incremental_harvest(
                 f"Existing documents.json contains duplicate OAI identifier {identifier!r}."
             )
         positions[identifier] = position
+        position_done = position + 1
         position_progress.report(position + 1, extra={"records_indexed": position + 1})
 
     pending_file = sync_pending_path(temp_dir)
@@ -158,8 +190,16 @@ def incremental_harvest(
         replay_progress = ProgressReporter(
             "sync", total=len(pending_entries), message="sync pending replay progress"
         )
-        for position, entry in enumerate(pending_entries, start=1):
+        replay_done = 0
+
+        def replay_snapshot() -> tuple[int, dict[str, object]]:
+            return replay_done, {"changes_replayed": replay_done}
+
+        for position, entry in replay_progress.iterate(
+            enumerate(pending_entries, start=1), replay_snapshot
+        ):
             pending_changes[entry["identifier"]] = entry["item"]
+            replay_done = position
             replay_progress.report(position, extra={"changes_replayed": position})
         merged, _, _ = _merge_oai_changes(existing_items, pending_changes)
         # The pending journal makes this operation replayable. Keep the harvest
@@ -247,8 +287,16 @@ def incremental_harvest(
         baseline_progress = ProgressReporter(
             "sync", total=len(existing_items), message="sync baseline progress"
         )
-        for position, item in enumerate(existing_items, start=1):
+        baseline_done = 0
+
+        def baseline_snapshot() -> tuple[int, dict[str, object]]:
+            return baseline_done, {"records_scanned": baseline_done}
+
+        for position, item in baseline_progress.iterate(
+            enumerate(existing_items, start=1), baseline_snapshot
+        ):
             value = str(item.get("oai_datestamp") or "").strip()
+            baseline_done = position
             baseline_progress.report(position, extra={"records_scanned": position})
             if not value:
                 continue
@@ -437,9 +485,17 @@ def incremental_harvest(
     delete_list_progress = ProgressReporter(
         "sync", total=len(changes), message="sync deletion list progress"
     )
-    for position, (identifier, item) in enumerate(changes.items(), start=1):
+    delete_list_done = 0
+
+    def delete_list_snapshot() -> tuple[int, dict[str, object]]:
+        return delete_list_done, {"deletions_found": len(deleted_identifiers)}
+
+    for position, (identifier, item) in delete_list_progress.iterate(
+        enumerate(changes.items(), start=1), delete_list_snapshot
+    ):
         if item is None:
             deleted_identifiers.append(identifier)
+        delete_list_done = position
         delete_list_progress.report(position, extra={"deletions_found": len(deleted_identifiers)})
     deleted_identifiers.sort()
     next_state = {
@@ -476,8 +532,16 @@ def incremental_harvest(
     pending_write_progress = ProgressReporter(
         "sync", total=len(changes), message="sync pending journal write progress"
     )
-    for position, (identifier, item) in enumerate(changes.items(), start=1):
+    pending_write_done = 0
+
+    def pending_write_snapshot() -> tuple[int, dict[str, object]]:
+        return pending_write_done, {"changes_written": pending_write_done}
+
+    for position, (identifier, item) in pending_write_progress.iterate(
+        enumerate(changes.items(), start=1), pending_write_snapshot
+    ):
         pending_changes_payload.append({"identifier": identifier, "item": item})
+        pending_write_done = position
         pending_write_progress.report(position, extra={"changes_written": position})
     pending_payload = {
         "endpoint": endpoint,
