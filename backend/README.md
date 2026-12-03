@@ -290,7 +290,7 @@ need. `.env.example` is the full inventory with the reasoning for each value.
 | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL` |
 | `LOG_FORMAT` | `text` | `text` for `[time] [logger] [LEVEL] message key=value`; `json` for one JSON object per line when a collector reads it |
 | `LOG_FILE` | — | Also append logs to this file, e.g. `logs/aisen.log` |
-| `TZ` | — (Compose: `Asia/Jakarta`) | Log stamps are local time. Containers default to WIB via Compose; empty means "leave the machine's zone alone", which is what a host run wants. An unknown name fails startup instead of quietly logging in UTC |
+| `TZ` | — (Compose: `Asia/Jakarta`) | Local-time zone for processes that use the machine clock (such as `watch.py`). Application text/JSON logs from `common.log` always use UTC. Empty leaves the host's local zone unchanged |
 | `OAI_ENDPOINT` | `https://eprints2.undip.ac.id/cgi/oai2` | Harvest source |
 | `INGEST_TARGET` | `1000` | Valid records to harvest |
 | `INGEST_JSON_PATH` | `data/documents.json` | Harvest output |
@@ -456,7 +456,9 @@ hang:
 - **Ingestion progress.** Long-running harvest, sync, journal, index, embedding,
   and upsert loops emit a heartbeat every `PROGRESS_EVERY` seconds (5 by
   default), including when records are rejected, deleted, duplicated, or
-  unchanged. When a total is known, progress uses the same structured fields
+  unchanged. Progress events are logged at INFO, so use `LOG_LEVEL=INFO` or
+  `DEBUG` to see them. A background heartbeat also covers slow source reads,
+  embedding calls, and database batches. When a total is known, progress uses the same structured fields
   everywhere: `stage`, `done`, `total`, `percent`, `rate_per_s`, and
   `eta_s` (for example `stage=embedding, done=25000, total=47993,
   percent=52.1, rate_per_s=19.3, eta_s=1190`). An unknown total is emitted as
@@ -576,7 +578,7 @@ EMBED_BATCH_SIZE=16
 EMBED_CHUNK_SIZE=1000
 INSERT_BATCH_SIZE=500
 PROGRESS_EVERY=5
-LOG_LEVEL=WARNING
+LOG_LEVEL=INFO
 LOG_FILE=logs/aisen.log
 HEALTH_START_PERIOD=300s
 ```
