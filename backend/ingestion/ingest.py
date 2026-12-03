@@ -232,7 +232,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 duration = finish_stage("index")
                 log.info(
                     "stage complete",
-                    extra={"extra_data": {
+                    extra={"event": "stage_completed", "extra_data": {
                         "stage": "index",
                         "documents": counts["documents"],
                         "status": "ok",
@@ -245,7 +245,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 stage_started = time.monotonic()
                 log.info(
                     "stage start",
-                    extra={"extra_data": {"stage": "upsert", "source": args.json, "db": args.db}},
+                    extra={"event": "stage_started", "extra_data": {"stage": "upsert", "source": args.json, "db": args.db}},
                 )
                 upsert_stats: dict[str, object] = {}
                 counts["documents_updated"] = upsert_index(
@@ -266,7 +266,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 counts["corpus_hash"] = upsert_stats.get("corpus_hash")
                 log.info(
                     "stage complete",
-                    extra={"extra_data": {
+                    extra={"event": "stage_completed", "extra_data": {
                         "stage": "upsert",
                         "updated": counts["documents_updated"],
                         "reembedded": counts["documents_reembedded"],
@@ -283,7 +283,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 stage_started = time.monotonic()
                 log.info(
                     "stage start",
-                    extra={"extra_data": {"stage": "sync", "source": args.json, "db": args.db}},
+                    extra={"event": "stage_started", "extra_data": {"stage": "sync", "source": args.json, "db": args.db}},
                 )
                 harvest_stats: dict[str, object] = {}
                 sync_result = incremental_harvest(
@@ -359,7 +359,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 counts["corpus_hash"] = upsert_stats.get("corpus_hash")
                 log.info(
                     "stage complete",
-                    extra={"extra_data": {
+                    extra={"event": "stage_completed", "extra_data": {
                         "stage": "sync",
                         "from": sync_result["from"],
                         "until": sync_result["until"],
