@@ -3669,20 +3669,42 @@ def test_unreadable_corpus_accounts_for_every_discarded_journal_record(
 
 
 def test_progress_reporter_heartbeat_runs_during_a_blocked_iterator(caplog):
-    import time
+    import logging
+    from threading import Event
 
     progress = reporting.ProgressReporter(
-        "test", total=10, interval_s=0.03, message="blocked iterator progress"
+        "test", total=10, interval_s=0.1, message="blocked iterator progress"
     )
+    second_heartbeat = Event()
+
+    class SecondHeartbeatHandler(logging.Handler):
+        def __init__(self):
+            super().__init__()
+            self.count = 0
+
+        def emit(self, record):
+            if record.getMessage() == "blocked iterator progress":
+                self.count += 1
+                if self.count >= 2:
+                    second_heartbeat.set()
+
+    handler = SecondHeartbeatHandler()
+    logger = logging.getLogger("aisen.ingest")
+    logger.addHandler(handler)
 
     def blocked_items():
-        time.sleep(0.12)
+        assert second_heartbeat.wait(timeout=1), (
+            "the background reporter did not emit two heartbeats while next() blocked"
+        )
         yield "record"
 
-    with caplog.at_level("INFO"):
-        assert list(progress.iterate(
-            blocked_items(), lambda: (0, {"kept": 0})
-        )) == ["record"]
+    try:
+        with caplog.at_level("INFO"):
+            assert list(progress.iterate(
+                blocked_items(), lambda: (0, {"kept": 0})
+            )) == ["record"]
+    finally:
+        logger.removeHandler(handler)
 
     lines = [
         record for record in caplog.records
