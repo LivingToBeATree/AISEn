@@ -125,16 +125,17 @@ def _read_journal(
                     identifier = str(
                         raw_identifier or entry.get("oai_identifier") or ""
                     ).strip()
-                    if identifier and identifier in seen:
+                    if not identifier:
+                        dropped["missing_identity"] = dropped.get("missing_identity", 0) + 1
+                    elif identifier in seen:
                         dropped["duplicate"] = dropped.get("duplicate", 0) + 1
                     else:
-                        if identifier:
-                            # URL fallback identities are journal deduplication
-                            # keys, not OAI identifiers. Preserve the empty OAI
-                            # field so the index continues to use its URL fallback.
-                            if not identifier.startswith("url:"):
-                                entry.setdefault("oai_identifier", identifier)
-                            seen.add(identifier)
+                        # URL fallback identities are journal deduplication
+                        # keys, not OAI identifiers. Preserve the empty OAI
+                        # field so the index continues to use its URL fallback.
+                        if not identifier.startswith("url:"):
+                            entry.setdefault("oai_identifier", identifier)
+                        seen.add(identifier)
                         items.append(entry)
 
             progress.report(
