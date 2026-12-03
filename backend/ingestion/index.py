@@ -193,9 +193,17 @@ def _corpus_fingerprint(
     progress = ProgressReporter(
         stage, total=len(documents), message=f"{stage} fingerprint progress"
     )
-    for position, text in enumerate(documents, start=1):
+    hashed = 0
+
+    def hash_snapshot() -> tuple[int, dict[str, object]]:
+        return hashed, {"records_hashed": hashed}
+
+    for position, text in progress.iterate(
+        enumerate(documents, start=1), hash_snapshot
+    ):
         digest.update(text.encode("utf-8"))
         digest.update(b"\x00")
+        hashed = position
         progress.report(position, extra={"records_hashed": position})
     return digest.hexdigest()
 
