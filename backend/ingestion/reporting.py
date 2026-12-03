@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 import json
 import logging
 import os
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Event, Lock, Thread
 
 from . import settings
 
@@ -33,6 +36,7 @@ class ProgressReporter:
         self.last_logged = self.started
         self.message = message or f"{stage} progress"
         self.logger = logging.getLogger("aisen.ingest")
+        self._lock = Lock()
 
     def report(
         self,
@@ -42,38 +46,82 @@ class ProgressReporter:
         force: bool = False,
     ) -> bool:
         """Log after the configured wall-clock interval; return whether emitted."""
-        now = time.monotonic()
-        if not force and now - self.last_logged < self.interval_s:
-            return False
-        elapsed_s = max(now - self.started, 1e-9)
-        processed = max(0, int(done) - self.start_done)
-        rate = processed / elapsed_s
-        percent = (
-            100.0 * int(done) / self.total
-            if self.total is not None and self.total > 0
-            else None
+        # The regular loop and background heartbeat may arrive together.
+        # Keep the cadence check and timestamp update atomic.
+        with self._lock:
+            now = time.monotonic()
+            if not force and now - self.last_logged < self.interval_s:
+                return False
+            elapsed_s = max(now - self.started, 1e-9)
+            processed = max(0, int(done) - self.start_done)
+            rate = processed / elapsed_s
+            percent = (
+                100.0 * int(done) / self.total
+                if self.total is not None and self.total > 0
+                else None
+            )
+            eta = (
+                max(0, self.total - int(done)) / rate
+                if self.total is not None and rate > 0
+                else None
+            )
+            data: dict[str, object] = {
+                "stage": self.stage,
+                "done": int(done),
+                "total": self.total,
+                "percent": percent,
+                "rate_per_s": rate,
+                "eta_s": eta,
+            }
+            if extra:
+                data.update(extra)
+            self.logger.info(
+                self.message,
+                extra={"extra_data": data},
+            )
+            self.last_logged = now
+            return True
+
+    @contextmanager
+    def heartbeat(
+        self,
+        snapshot: Callable[[], tuple[int, dict[str, object]]],
+    ) -> Iterator[None]:
+        """Keep emitting progress while one blocking operation is in flight."""
+        stop = Event()
+
+        def pulse() -> None:
+            while not stop.wait(self.interval_s):
+                try:
+                    done, extra = snapshot()
+                    self.report(done, extra=extra)
+                except Exception:
+                    self.logger.exception(
+                        "progress heartbeat snapshot failed",
+                        extra={"extra_data": {"stage": self.stage}},
+                    )
+                    return
+
+        thread = Thread(
+            target=pulse,
+            name=f"aisen-progress-{self.stage}",
+            daemon=True,
         )
-        eta = (
-            max(0, self.total - int(done)) / rate
-            if self.total is not None and rate > 0
-            else None
-        )
-        data: dict[str, object] = {
-            "stage": self.stage,
-            "done": int(done),
-            "total": self.total,
-            "percent": percent,
-            "rate_per_s": rate,
-            "eta_s": eta,
-        }
-        if extra:
-            data.update(extra)
-        self.logger.info(
-            self.message,
-            extra={"extra_data": data},
-        )
-        self.last_logged = now
-        return True
+        thread.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            thread.join()
+
+    def iterate(
+        self,
+        items: Iterable[object],
+        snapshot: Callable[[], tuple[int, dict[str, object]]],
+    ) -> Iterator[object]:
+        """Iterate while a heartbeat remains active, including during blocked next calls."""
+        with self.heartbeat(snapshot):
+            yield from items
 
 
 def _utc_now() -> str:
