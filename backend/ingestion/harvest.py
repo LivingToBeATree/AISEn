@@ -429,15 +429,16 @@ def harvest(
         start_done=scanned, message="harvest progress",
     )
 
+    def progress_snapshot() -> tuple[int, dict[str, object]]:
+        return scanned, {
+            "kept": len(items),
+            "dropped": dropped.copy(),
+            "dropped_total": sum(dropped.values()),
+        }
+
     def report_progress() -> None:
-        progress.report(
-            scanned,
-            extra={
-                "kept": len(items),
-                "dropped": dropped.copy(),
-                "dropped_total": sum(dropped.values()),
-            },
-        )
+        done, extra = progress_snapshot()
+        progress.report(done, extra=extra)
 
     if resumed_at:
         log.info(
@@ -518,8 +519,8 @@ def harvest(
             + "\n",
         )
 
+    iterator = progress.iterate(stream, progress_snapshot)
     try:
-        iterator = iter(stream)
         while True:
             try:
                 record = next(iterator)
@@ -602,7 +603,10 @@ def harvest(
             if records_in_page is not None and len(page) >= records_in_page:
                 commit_page(scanned)
     finally:
-        commit_page(scanned)
+        try:
+            commit_page(scanned)
+        finally:
+            iterator.close()
 
     _write(out, json.dumps(items, ensure_ascii=False, indent=2))
 
