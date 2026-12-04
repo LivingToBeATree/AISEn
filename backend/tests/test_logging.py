@@ -9,7 +9,9 @@ from pathlib import PurePosixPath, PureWindowsPath
 
 import pytest
 
-from common.log import JsonFormatter, TextFormatter
+from common.log import (
+    JsonFormatter, RunIdFilter, TextFormatter, new_run_id, reset_run_id, set_run_id,
+)
 
 
 def make_record(
@@ -200,3 +202,29 @@ def test_log_formatters_still_reject_unknown_non_json_types():
         TextFormatter().format(record)
     with pytest.raises(TypeError, match="not JSON serializable"):
         JsonFormatter().format(record)
+
+
+
+def test_run_id_is_attached_to_json_and_text_records():
+    run_id = new_run_id()
+    token = set_run_id(run_id)
+    try:
+        record = make_record(event="ingest_started")
+        assert RunIdFilter().filter(record) is True
+
+        payload = json.loads(JsonFormatter().format(record))
+        line = TextFormatter().format(record)
+
+        assert payload["data"]["run_id"] == run_id
+        assert f'run_id="{run_id}"' in line
+    finally:
+        reset_run_id(token)
+
+
+def test_separate_ingestion_runs_receive_distinct_ids():
+    first = new_run_id()
+    second = new_run_id()
+
+    assert first != second
+    assert len(first) == 32
+    assert len(second) == 32
