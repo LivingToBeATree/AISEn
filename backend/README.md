@@ -296,7 +296,7 @@ need. `.env.example` is the full inventory with the reasoning for each value.
 | `INGEST_JSON_PATH` | `data/documents.json` | Harvest output |
 | `INSERT_BATCH_SIZE` | `1000` | Records per ChromaDB insert (cap ≈ 5,461) |
 | `EMBED_BATCH_SIZE` | `64` | Documents per embedding batch |
-| `PROGRESS_EVERY` | `5` | Minimum seconds between progress lines in long-running loops |
+| `PROGRESS_INTERVAL_SECONDS` | `5` | Minimum seconds between progress lines in long-running loops |
 | `EMBED_CHUNK_SIZE` | `5000` | Encode and log in chunks of N documents |
 | `MIN_DESCRIPTION_CHARS` | `50` | Harvest filter: skip shorter abstracts |
 | `TEMP_DIR` | `data/temp` | Resume state (harvest journal + cursor, index phase + vector cache) and the ingest lock |
@@ -305,7 +305,7 @@ need. `.env.example` is the full inventory with the reasoning for each value.
 | `OFELIA_SYNC_SCHEDULE` | `0 0 2 * * *` | Daily incremental sync schedule (six cron fields incl. seconds); only used with the opt-in `scheduled` profile |
 | `ALERT_WEBHOOK_URL` | — | Optional webhook for API health changes and blocked OAI sync alerts |
 
-Ingestion flags (`--target`, `--endpoint`, `--json`, `--db`, `--progress-every`,
+Ingestion flags (`--target`, `--endpoint`, `--json`, `--db`, `--progress-interval-seconds`,
 `--embed-chunk-size`, `--fresh`) still override the corresponding variables for a
 single run. The `--upsert` flag selects the incremental index-update path; it
 requires an index previously built with stable OAI record IDs. Unlike the other
@@ -454,7 +454,7 @@ Long-running work announces itself, so a silent process is never mistaken for a
 hang:
 
 - **Ingestion progress.** Long-running harvest, sync, journal, index, embedding,
-  and upsert loops emit a heartbeat every `PROGRESS_EVERY` seconds (5 by
+  and upsert loops emit a heartbeat every `PROGRESS_INTERVAL_SECONDS` seconds (5 by
   default), including when records are rejected, deleted, duplicated, or
   unchanged. Progress events are logged at INFO, so use `LOG_LEVEL=INFO` or
   `DEBUG` to see them. A background heartbeat also covers slow source reads,
@@ -539,7 +539,7 @@ Two facts invert the usual intuition, so start there:
   Chroma fetches that many candidates and Python filters them by `threshold`. The
   threshold already decides relevance, so a smaller candidate pool changes *what
   is shown* far less than it changes *how much work each request does*.
-- **`EMBED_*`, `INSERT_BATCH_SIZE` and `PROGRESS_EVERY` are ingest-only.** They
+- **`EMBED_*`, `INSERT_BATCH_SIZE` and `PROGRESS_INTERVAL_SECONDS` are ingest-only.** They
   change the memory peak and log volume of the `ingestion/` package and have zero
   effect on the serving container. Lowering them does not make the API cheaper.
 
@@ -580,7 +580,7 @@ LLM_TIMEOUT_SECONDS=20
 EMBED_BATCH_SIZE=16
 EMBED_CHUNK_SIZE=1000
 INSERT_BATCH_SIZE=500
-PROGRESS_EVERY=5
+PROGRESS_INTERVAL_SECONDS=5
 LOG_LEVEL=INFO
 LOG_FILE=logs/aisen.log
 HEALTH_START_PERIOD=300s
@@ -595,7 +595,7 @@ LLM_TIMEOUT_SECONDS=15
 EMBED_BATCH_SIZE=32
 EMBED_CHUNK_SIZE=2000
 INSERT_BATCH_SIZE=1000
-PROGRESS_EVERY=5
+PROGRESS_INTERVAL_SECONDS=5
 LOG_LEVEL=INFO
 LOG_FILE=logs/aisen.log
 HEALTH_START_PERIOD=180s
@@ -610,7 +610,7 @@ LLM_TIMEOUT_SECONDS=15
 EMBED_BATCH_SIZE=128
 EMBED_CHUNK_SIZE=10000
 INSERT_BATCH_SIZE=2000
-PROGRESS_EVERY=5
+PROGRESS_INTERVAL_SECONDS=5
 LOG_LEVEL=INFO
 LOG_FILE=logs/aisen.log
 HEALTH_START_PERIOD=120s
