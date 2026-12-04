@@ -160,7 +160,7 @@ def _write_run_marker(payload: dict) -> None:
     os.replace(temporary, path)
 
 
-def begin_run(*, started_at: str, stage: str) -> None:
+def begin_run(*, started_at: str, stage: str, run_id: str | None = None) -> None:
     """Warn about an earlier run that never reached its completion marker."""
     path = _run_marker_path()
     try:
@@ -182,28 +182,40 @@ def begin_run(*, started_at: str, stage: str) -> None:
                 if incomplete
                 else "ingest_previous_run_failed"
             ), "extra_data": {
+                "previous_run_id": previous.get("run_id"),
                 "previous_started_at": previous.get("started_at"),
                 "previous_stage": previous.get("stage", "unknown"),
                 "previous_status": previous_status,
                 "previous_error": previous.get("error"),
             }},
         )
-    _write_run_marker({"status": "running", "started_at": started_at, "stage": stage})
-
-
-def set_run_stage(*, started_at: str, stage: str) -> None:
-    _write_run_marker({"status": "running", "started_at": started_at, "stage": stage})
-
-
-def mark_run_failed(*, started_at: str, stage: str, error: str) -> None:
     _write_run_marker({
-        "status": "failed", "started_at": started_at, "stage": stage, "error": error,
+        "status": "running", "run_id": run_id,
+        "started_at": started_at, "stage": stage,
+    })
+
+
+def set_run_stage(
+    *, started_at: str, stage: str, run_id: str | None = None
+) -> None:
+    _write_run_marker({
+        "status": "running", "run_id": run_id,
+        "started_at": started_at, "stage": stage,
+    })
+
+
+def mark_run_failed(
+    *, started_at: str, stage: str, error: str, run_id: str | None = None
+) -> None:
+    _write_run_marker({
+        "status": "failed", "run_id": run_id,
+        "started_at": started_at, "stage": stage, "error": error,
     })
 
 
 @contextmanager
 def preserve_failed_run_marker(
-    *, started_at: str, stage: Callable[[], str]
+    *, started_at: str, stage: Callable[[], str], run_id: str | None = None
 ) -> Iterator[None]:
     """Persist a caught failure before the caller releases the ingestion lock."""
     try:
@@ -214,6 +226,7 @@ def preserve_failed_run_marker(
                 started_at=started_at,
                 stage=stage(),
                 error="{}: {}".format(type(error).__name__, error),
+                run_id=run_id,
             )
         except OSError as marker_error:
             logging.getLogger("aisen.ingest").error(
@@ -253,6 +266,7 @@ def _write_run_summary(
     counts: dict[str, object],
     error: str | None = None,
     resume_from: dict | None = None,
+    run_id: str | None = None,
 ) -> None:
     """Record how the last run ended, next to the data it produced.
 
@@ -273,6 +287,7 @@ def _write_run_summary(
     previous_corpus_hash = _last_corpus_hash(path)
     corpus_hash = counts.get("corpus_hash")
     payload = {
+        "run_id": run_id,
         "status": status,
         "corpus_hash": corpus_hash,
         "previous_corpus_hash": previous_corpus_hash,
