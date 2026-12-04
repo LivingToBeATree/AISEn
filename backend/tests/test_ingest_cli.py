@@ -31,6 +31,17 @@ from ingestion import (
 )
 
 # ---------- ingest: build_parser and main sequencing ----------
+def test_parser_names_progress_interval_units_explicitly():
+    args = ingest.build_parser().parse_args(
+        ["--harvest", "--progress-interval-seconds", "2"]
+    )
+    assert args.progress_interval_seconds == 2
+
+    with pytest.raises(SystemExit) as exc_info:
+        ingest.build_parser().parse_args(["--harvest", "--progress-every", "250"])
+    assert exc_info.value.code == 2
+
+
 def test_harvest_skipped_count_reaches_the_run_summary(tmp_path, monkeypatch, ingest_settings):
     data_dir = tmp_path / "data"
     ingest_settings(
