@@ -1,30 +1,35 @@
 """Shared structured logging for the API and ingestion pipeline.
 
-Progress convention for long-running work:
-- **R1:** Emit recurring progress while long-running loops work, on a wall-clock
-  cadence (5 seconds by default), not only after N accepted items. Check the
-  cadence on rejected, deleted, unchanged, and accepted records so quiet or
+Progress cadence and accounting:
+- Long-running loops emit recurring progress on a wall-clock cadence (5 seconds
+  by default), not only after accepted items. Check the cadence for accepted,
+  rejected, deleted, duplicate, and unchanged records so quiet or
   zero-acceptance workloads remain visibly alive.
-- **R2:** When a total is known, progress uses the shared fields `stage`,
-  `done`, `total`, `percent`, `rate_per_s`, and `eta_s`. When unknown,
-  set `total`, `percent`, and `eta_s` to null and report known counts.
-  Counts are integers; rates and durations are seconds-based numbers.
-- **R3:** Resume events use the same progress vocabulary, including `done`,
-  `total`, `percent`, `rate_per_s`, and `eta_s`; unknown measurements are
-  null. Stage completion uses `stage`, `status`, and stage-local
-  `duration_s`, measured from that stage's own start. Run duration is a
-  separate `run_duration_s` value.
-- **R9:** Every application log call supplies an explicit event from
-  `EVENT_NAMES`. Untagged third-party records use the stable `external_log`
-  token; event names never derive from function names or message wording.
-- **R10:** Every log record emitted during one ingestion execution carries
-  the same unique `run_id`; a separate execution gets a different ID. The
-  active marker and successful history entry persist that ID, and a later
+- Progress records use `stage`, `done`, `total`, `percent`, `rate_per_s`,
+  and `eta_s`. When the total is unknown, set `total`, `percent`, and
+  `eta_s` to null while continuing to report known counts. Counts are
+  integers; rates and durations are seconds-based numbers.
+- Resume records use the same progress fields and report reused work with
+  `reused`. Stage-completion records include `stage`, `status`, and
+  stage-local `duration_s`, measured from that stage's own start. Whole-run
+  duration is reported separately as `run_duration_s`.
+
+Event identity:
+- Every application log call supplies an explicit event from `EVENT_NAMES`.
+  Untagged third-party records use the stable `external_log` token. Event
+  identity comes from the event field, never from function names or message
+  wording.
+
+Ingestion run correlation:
+- Every log record emitted during one ingestion execution carries the same
+  unique `run_id`; a separate execution gets a different ID. The active
+  marker and successful history entry persist that ID, and a later
   interrupted/failed-run warning exposes it as `previous_run_id`. Text
   traceback continuation lines repeat the ID so grep extracts the full error.
   API `request_id` remains request-scoped.
-- Put event-specific fields in extra_data, never only in prose. JSON nests them
-  under data; text flattens nested fields with dot-separated names.
+
+Put event-specific fields in `extra_data`, never only in prose. JSON nests
+them under `data`; text flattens nested fields with dot-separated names.
 See backend/AGENTS.md for contributor notes.
 
 The terminal frame remains compact: [timestamp] [LEVEL] [logger]: phrase | k=v.
