@@ -352,6 +352,7 @@ def test_failed_run_does_not_touch_history(tmp_path, monkeypatch, caplog):
         (tmp_path / "ingest_in_progress.json").read_text(encoding="utf-8")
     )
     assert run_marker["status"] == "failed"
+    assert run_marker["run_id"] == failed[0].run_id
     assert run_marker["stage"] == "harvest"
     assert run_marker["error"].startswith("TypeError: sequence item 1")
 
@@ -830,6 +831,39 @@ def test_main_assigns_one_run_id_to_pipeline_and_heartbeat_records(
         for line in (data_dir / "history.json").read_text(encoding="utf-8").splitlines()
     ]
     assert [entry["run_id"] for entry in history] == [first_id, second_id]
+
+
+def test_main_resets_run_context_after_keyboard_interrupt(
+    tmp_path, monkeypatch, caplog, ingest_settings
+):
+    data_dir = tmp_path / "data"
+    ingest_settings(
+        ingest_json_path=str(data_dir / "documents.json"),
+        temp_dir=str(data_dir / "temp"),
+    )
+    monkeypatch.setattr(ingest, "ingest_lock", lambda: nullcontext())
+    caplog.handler.addFilter(RunIdFilter())
+
+    def interrupt(**kwargs):
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(ingest, "harvest", interrupt)
+
+    with pytest.raises(KeyboardInterrupt):
+        ingest.main(["--harvest"])
+
+    marker = json.loads(
+        (data_dir / "ingest_in_progress.json").read_text(encoding="utf-8")
+    )
+    assert marker["status"] == "running"
+    assert marker["run_id"]
+
+    ingest.log.info("outside ingestion run", extra={"event": "external_log"})
+    outside = next(
+        record for record in reversed(caplog.records)
+        if record.getMessage() == "outside ingestion run"
+    )
+    assert not hasattr(outside, "run_id")
 
 
 def test_run_marker_reports_interrupted_previous_stage(tmp_path, monkeypatch, caplog):
