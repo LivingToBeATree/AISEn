@@ -29,6 +29,8 @@ JSON output is one object per line with a stable envelope.
 from __future__ import annotations
 import json
 import logging
+from contextvars import ContextVar, Token
+import uuid
 import os
 import sys
 from datetime import datetime, timezone
@@ -97,6 +99,34 @@ EVENT_NAMES = frozenset({
     "service_search_completed",
 })
 
+# A run ID is scoped to one ingestion execution and copied into every log record.
+_RUN_ID: ContextVar[str | None] = ContextVar("aisen_run_id", default=None)
+
+
+def new_run_id() -> str:
+    """Return a globally unique identifier for one ingestion execution."""
+    return uuid.uuid4().hex
+
+
+def set_run_id(run_id: str) -> Token[str | None]:
+    """Set the active ingestion run ID in the current execution context."""
+    return _RUN_ID.set(run_id)
+
+
+def reset_run_id(token: Token[str | None]) -> None:
+    """Restore the context that was active before an ingestion run."""
+    _RUN_ID.reset(token)
+
+
+class RunIdFilter(logging.Filter):
+    """Attach the active ingestion run ID to every record handled in its context."""
+    def filter(self, record: logging.LogRecord) -> bool:
+        run_id = _RUN_ID.get()
+        if run_id is not None:
+            record.run_id = run_id
+        return True
+
+
 _OWNED = "_aisen_handler"
 
 def _service_name(name: str) -> str:
@@ -118,7 +148,7 @@ def _timestamp(record: logging.LogRecord) -> str:
 def _record_data(record: logging.LogRecord) -> dict[str, Any]:
     data = dict(getattr(record, "extra_data", None) or {})
     for name in ("request_id", "method", "path", "status", "duration_ms", "documents",
-                 "stage", "progress", "rate_per_s", "eta_s", "percent", "done", "total"):
+                 "stage", "progress", "run_id", "rate_per_s", "eta_s", "percent", "done", "total"):
         value = getattr(record, name, None)
         if value is not None and name not in data:
             data[name] = value
@@ -180,6 +210,7 @@ def configure_logging(service: str) -> logging.Logger:
         stream = logging.StreamHandler(sys.stderr)
         stream.setFormatter(formatter)
         setattr(stream, "_aisen_handler", True)
+        stream.addFilter(RunIdFilter())
         root.addHandler(stream)
         if SETTINGS.log_file:
             path = Path(SETTINGS.log_file)
@@ -187,6 +218,7 @@ def configure_logging(service: str) -> logging.Logger:
             handler = logging.FileHandler(path, encoding="utf-8")
             handler.setFormatter(formatter)
             setattr(handler, "_aisen_handler", True)
+            handler.addFilter(RunIdFilter())
             root.addHandler(handler)
     root.setLevel(SETTINGS.log_level)
     return logging.getLogger(service)
