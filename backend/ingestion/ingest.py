@@ -453,7 +453,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             except OSError as marker_error:
                 log.error(
                     "OAI SYNC FAILURE MARKER WRITE FAILED",
-                    extra={"extra_data": {"error": str(marker_error)}},
+                    extra={"event": "ingest_failure_marker_write_failed", "extra_data": {"error": str(marker_error)}},
                 )
         log.error(
             "INGEST FAILED",
