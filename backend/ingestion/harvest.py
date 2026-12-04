@@ -390,7 +390,7 @@ def harvest(
     endpoint: str | None = None,
     output: str | Path | None = None,
     records: Iterable | None = None,
-    progress_every: int | None = None,
+    progress_interval_seconds: int | None = None,
     fresh: bool = False,
     temp_dir: str | Path | None = None,
     stats: dict | None = None,
@@ -421,7 +421,7 @@ def harvest(
     if target < 1:
         raise ValueError(f"--target must be >= 1 (got {target})")
 
-    progress_interval_s = max(0.1, float(progress_every or s.progress_every))
+    progress_interval_s = max(0.1, float(progress_interval_seconds or s.progress_interval_seconds))
     paths = harvest_paths(temp_dir)
     journal, state_path, out = paths["journal"], paths["state"], Path(output)
 
