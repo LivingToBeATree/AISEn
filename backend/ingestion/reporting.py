@@ -219,7 +219,7 @@ def preserve_failed_run_marker(
             logging.getLogger("aisen.ingest").error(
                 "INGEST RUN MARKER WRITE FAILED",
                 extra={
-                    "event": "ingest_run_marker_write_failed",
+                    "event": "ingest_failure_marker_write_failed",
                     "extra_data": {"error": str(marker_error)},
                 },
             )
