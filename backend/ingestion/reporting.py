@@ -31,7 +31,7 @@ class ProgressReporter:
         self.stage = stage
         self.total = total
         self.start_done = int(start_done)
-        configured = settings.get().progress_every if interval_s is None else interval_s
+        configured = settings.get().progress_interval_seconds if interval_s is None else interval_s
         self.interval_s = max(0.1, float(configured))
         self.started = time.monotonic()
         self.last_logged = self.started
