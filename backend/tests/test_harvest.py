@@ -889,7 +889,7 @@ def test_progress_reporter_emits_recurring_wall_clock_updates(monkeypatch, caplo
         if record.getMessage() == "test progress"
     ]
     assert len(lines) == 2
-    assert all(record.event == "test_progress" for record in lines)
+    assert all(record.event == "ingest_progress" for record in lines)
     assert [record.extra_data["done"] for record in lines] == [2, 4]
 
 def test_journal_replacement_accounts_for_old_records_absent_from_corpus(
