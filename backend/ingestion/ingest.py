@@ -32,7 +32,7 @@ from typing import Sequence
 # `ingest.chromadb.PersistentClient` and `ingest.resolve_device`; the moved index
 # code resolves both through this module. Do not remove them as unused.
 import chromadb
-from common.log import configure_logging
+from common.log import configure_logging, new_run_id, reset_run_id, set_run_id
 from common.device import resolve_device
 from . import settings
 from .harvest import OAIRecordError, _resume_snapshot, harvest
@@ -149,6 +149,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     # What this run inherited, so a history entry for a 500-record run that
     # started at 200 is explainable instead of looking like a shrunk corpus.
     resume_from: dict | None = None
+    run_id = new_run_id()
+    run_id_token = set_run_id(run_id)
 
     def elapsed() -> float:
         return time.monotonic() - started
@@ -428,6 +430,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             finish_run()
     except IngestLocked as error:
         log.error("INGEST REFUSED", extra={"event": "ingest_refused", "extra_data": {"reason": str(error)}})
+        reset_run_id(run_id_token)
         return 2
     except Exception as error:  # noqa: BLE001 - the last line must state the cause
         blocked_counts: dict[str, object] = {}
@@ -470,6 +473,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         # moved the corpus forward. A failure produced nothing to point at, and
         # an entry claiming one would let `/ready` report stale success or a
         # half-finished run as if it were data.
+        reset_run_id(run_id_token)
         return 1
 
     log.info(
@@ -480,6 +484,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             **{name: value for name, value in counts.items() if name != "stage_durations_s"},
         }},
     )
+    reset_run_id(run_id_token)
     return 0
 
 
