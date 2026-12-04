@@ -96,6 +96,7 @@ def test_json_collects_standard_progress_fields():
 def test_text_uses_same_frame_and_flattens_nested_data():
     line = TextFormatter().format(
         make_record(
+            event="harvest_progress",
             data={
                 "stage": "harvest",
                 "done": 12,
