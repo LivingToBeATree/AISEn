@@ -169,7 +169,7 @@ def _read_journal(
         stats.update(result)
     log.info(
         "journal read complete",
-        extra={"extra_data": {"stage": "journal_read", **result}},
+        extra={"event": "journal_read_completed", "extra_data": {"stage": "journal_read", **result}},
     )
     return items, seen
 
