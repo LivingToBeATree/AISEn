@@ -277,7 +277,7 @@ def incremental_harvest(
             log.warning(
                 "OAI datestamp granularity changed; restarting the date window "
                 "from earliestDatestamp"
-            )
+            , extra={"event": "oai_sync_granularity_changed"})
     else:
         # The first sync follows a full baseline harvest. Starting at the
         # repository's earliest datestamp would re-list the entire corpus, so
@@ -314,7 +314,7 @@ def incremental_harvest(
             from_at = max(earliest_at, latest_baseline - OAI_SYNC_OVERLAP)
             log.info(
                 "first OAI sync anchored to baseline datestamps",
-                extra={"extra_data": {
+                extra={"event": "oai_sync_baseline_anchored", "extra_data": {
                     "latest_baseline_datestamp": _format_oai_datestamp(
                         latest_baseline, granularity
                     ),
@@ -325,13 +325,13 @@ def incremental_harvest(
             log.warning(
                 "baseline has no usable OAI datestamps; first OAI sync starts "
                 "at earliestDatestamp"
-            )
+            , extra={"event": "oai_sync_baseline_datestamps_unavailable"})
 
     if from_at > now_value:
         log.warning(
             "selected OAI sync start is ahead of the current clock; "
             "restarting from earliestDatestamp"
-        )
+        , extra={"event": "oai_sync_window_restarted"})
         from_at = earliest_at
     if from_at > now_value:
         raise ValueError(
@@ -344,7 +344,7 @@ def incremental_harvest(
         log.warning(
             "OAI endpoint does not expose deleted-record headers; "
             "withdrawals cannot be detected through OAI-PMH"
-        )
+        , extra={"event": "oai_sync_deleted_record_headers_unavailable"})
 
     changes: dict[str, dict | None] = {}
     skipped = 0
@@ -452,7 +452,7 @@ def incremental_harvest(
                     dropped["unsuitable"] += 1
                     log.warning(
                         "incremental harvest skipped invalid record",
-                        extra={"extra_data": {
+                        extra={"event": "oai_sync_record_skipped", "extra_data": {
                             "identifier": identifier, "reason": "unsuitable",
                         }},
                     )
@@ -476,7 +476,7 @@ def incremental_harvest(
                     identifier,
                 ) from error
     except NoRecordsMatch:
-        log.info("incremental harvest found no matching OAI records")
+        log.info("incremental harvest found no matching OAI records", extra={"event": "oai_sync_no_records_match"})
     finally:
         records.close()
 
@@ -563,7 +563,7 @@ def incremental_harvest(
         stats.pop("deleted_identifiers", None)
     log.info(
         "incremental harvest complete",
-        extra={"extra_data": {
+        extra={"event": "oai_sync_completed", "extra_data": {
             key: value for key, value in result.items()
             if key not in {"state", "deleted_identifiers"}
         }},
