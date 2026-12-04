@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator
+from contextvars import copy_context
 from contextlib import contextmanager
 import json
 import logging
@@ -102,8 +103,10 @@ class ProgressReporter:
                     )
                     return
 
+        context = copy_context()
         thread = Thread(
-            target=pulse,
+            target=context.run,
+            args=(pulse,),
             name=f"aisen-progress-{self.stage}",
             daemon=True,
         )
