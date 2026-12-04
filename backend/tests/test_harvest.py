@@ -306,12 +306,15 @@ def test_harvest_does_not_resume_a_journal_an_interrupted_sync_left_stale(
 
 
 def test_harvest_warns_when_the_rebuild_discards_an_unreadable_corpus(
-    tmp_path, monkeypatch, caplog
+    tmp_path, caplog, ingest_settings
 ):
     # An unreadable corpus rebuilds to an empty journal just like a corpus that
     # is genuinely empty, so the destructive case must be distinguishable in the
     # log: it discarded every record the journal held.
-    settings = _harvest_settings(tmp_path, monkeypatch)
+    settings = ingest_settings(
+        ingest_json_path=str(tmp_path / "clean.json"),
+        temp_dir=str(tmp_path / "temp"),
+    )
     withdrawn = _corpus_item("Withdrawn", "oai:test:delete")
     kept = _corpus_item("Kept", "oai:test:kept")
     (tmp_path / "clean.json").write_text("not json at all", encoding="utf-8")
