@@ -167,7 +167,7 @@ def main(argv: Sequence[str] | None = None, *, _run_id: str) -> int:
     resume_from: dict | None = None
     run_id = _run_id
 
-def elapsed() -> float:
+    def elapsed() -> float:
         return time.monotonic() - started
 
     def finish_stage(name: str) -> float:
