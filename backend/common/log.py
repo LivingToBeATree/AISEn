@@ -199,7 +199,16 @@ class TextFormatter(logging.Formatter):
             phrase += " | " + ", ".join(f"{k}={_text_value(v)}" for k, v in pairs)
         line = head + phrase
         if record.exc_info:
-            line += "\n" + self.formatException(record.exc_info)
+            traceback = self.formatException(record.exc_info)
+            run_id = getattr(record, "run_id", None)
+            if run_id is not None:
+                # Text logs are commonly extracted with grep. Tag every
+                # continuation line so the full traceback stays with its run.
+                traceback = "\n".join(
+                    f'run_id="{run_id}" | {part}'
+                    for part in traceback.splitlines()
+                )
+            line += "\n" + traceback
         return line
 
 class JsonFormatter(logging.Formatter):
