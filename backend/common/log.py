@@ -32,6 +32,7 @@ import json
 import logging
 from contextvars import ContextVar, Token
 import uuid
+import warnings
 import os
 import sys
 from datetime import datetime, timezone
@@ -143,6 +144,11 @@ def _event_name(record: logging.LogRecord) -> str:
         # Formatters must never discard an otherwise useful log record because
         # of a typo. Preserve the bad token as data so it remains diagnosable.
         record.invalid_event = event
+        warnings.warn(
+            f"Unknown logging event token {event!r}; using external_log",
+            RuntimeWarning,
+            stacklevel=2,
+        )
         return "external_log"
     return event
 
