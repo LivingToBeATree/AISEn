@@ -247,7 +247,7 @@ def _resumable_stored_ids(
     if state.get("fingerprint") != fingerprint or state.get("model") != model_name:
         log.info(
             "index restart",
-            extra={"extra_data": {
+            extra={"event": "index_resume_restarted", "extra_data": {
                 "reason": "corpus or model changed since the partial build",
                 "started_with": state.get("fingerprint"),
                 "now": fingerprint,
@@ -505,7 +505,7 @@ def build_index(
     ):
         log.info(
             "index up to date",
-            extra={"extra_data": {"documents": document_count}},
+            extra={"event": "index_up_to_date", "extra_data": {"documents": document_count}},
         )
         # A crashed build can leave resume state behind while the collection
         # already matches; drop it so a later run cannot resume against a
@@ -533,7 +533,7 @@ def build_index(
 
     log.info(
         "embedding",
-        extra={"extra_data": {
+        extra={"event": "embedding_started", "extra_data": {
             "documents": len(todo),
             "chunk": embed_chunk_size or s.embed_chunk_size,
             "batch": s.embed_batch_size,
@@ -577,7 +577,7 @@ def build_index(
             stats["device"] = device
         log.info(
             "embedding device",
-            extra={"extra_data": {
+            extra={"event": "embedding_device_resolved", "extra_data": {
                 "requested": s.embed_device,
                 "device": device,
             }},
@@ -674,7 +674,7 @@ def build_index(
     # build that already finished.
     _clear_vectors(cache_path)
     state_path.unlink(missing_ok=True)
-    log.info("index complete", extra={"extra_data": {"documents": total, "metadata": collection.metadata}})
+    log.info("index complete", extra={"event": "index_completed", "extra_data": {"documents": total, "metadata": collection.metadata}})
     return total
 
 
@@ -829,7 +829,7 @@ def upsert_index(
                 stats["device"] = device
             log.info(
                 "embedding device",
-                extra={"extra_data": {
+                extra={"event": "embedding_device_resolved", "extra_data": {
                     "requested": s.embed_device,
                     "device": device,
                 }},
@@ -881,7 +881,7 @@ def upsert_index(
         })
     log.info(
         "index upsert complete",
-        extra={"extra_data": {
+        extra={"event": "index_upsert_completed", "extra_data": {
             "updated": len(changed) + len(metadata_only),
             "reembedded": len(changed),
             "metadata_updated": len(metadata_only),
@@ -912,7 +912,7 @@ def query_demo(
         device = _ingest_module().resolve_device(s.embed_device)
         log.info(
             "embedding device",
-            extra={"extra_data": {
+            extra={"event": "embedding_device_resolved", "extra_data": {
                 "requested": s.embed_device,
                 "device": device,
             }},
