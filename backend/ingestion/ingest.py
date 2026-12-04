@@ -83,9 +83,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="number of valid records to collect",
     )
     parser.add_argument(
-        "--progress-every",
+        "--progress-interval-seconds",
         type=int,
-        default=s.progress_every,
+        default=s.progress_interval_seconds,
         help="minimum seconds between harvest progress lines",
     )
     parser.add_argument(
@@ -206,7 +206,7 @@ def main(argv: Sequence[str] | None = None, *, _run_id: str) -> int:
                         target=args.target,
                         endpoint=args.endpoint,
                         output=args.json,
-                        progress_every=args.progress_every,
+                        progress_interval_seconds=args.progress_interval_seconds,
                         fresh=args.fresh,
                         stats=harvest_stats,
                     )
