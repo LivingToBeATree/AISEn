@@ -43,14 +43,14 @@ def test_json_has_stable_envelope_and_utc_millisecond_timestamp():
 
 
 def test_json_uses_explicit_event_name():
-    payload = json.loads(JsonFormatter().format(make_record(event="harvest_progress")))
-    assert payload["event"] == "harvest_progress"
+    payload = json.loads(JsonFormatter().format(make_record(event="ingest_progress")))
+    assert payload["event"] == "ingest_progress"
 
 
-def test_json_uses_stable_fallback_event_when_not_supplied():
+def test_json_uses_stable_external_fallback_event_when_not_supplied():
     first = json.loads(JsonFormatter().format(make_record("Harvest: 50% complete!")))
     second = json.loads(JsonFormatter().format(make_record("Harvest finished")))
-    assert first["event"] == "ingest_make_record"
+    assert first["event"] == "external_log"
     assert second["event"] == first["event"]
 
 
@@ -96,7 +96,7 @@ def test_json_collects_standard_progress_fields():
 def test_text_uses_same_frame_and_flattens_nested_data():
     line = TextFormatter().format(
         make_record(
-            event="harvest_progress",
+            event="ingest_progress",
             data={
                 "stage": "harvest",
                 "done": 12,
@@ -107,7 +107,7 @@ def test_text_uses_same_frame_and_flattens_nested_data():
 
     assert line.startswith("[2026-")
     assert "] [INFO] [ingest]: Harvest progress | " in line
-    assert 'event="harvest_progress"' in line
+    assert 'event="ingest_progress"' in line
     assert 'stage="harvest"' in line
     assert "done=12" in line
     assert "dropped.deleted=2" in line
@@ -186,6 +186,12 @@ def test_json_serializes_nested_pathlike_values():
         "windows": str(PureWindowsPath("C:/AISEn/data/output.json")),
         "posix": "/tmp/AISEn/output.json",
     }
+
+
+
+def test_json_rejects_event_outside_closed_vocabulary():
+    with pytest.raises(ValueError, match="Unknown logging event token"):
+        JsonFormatter().format(make_record(event="made_up_event"))
 
 
 def test_log_formatters_still_reject_unknown_non_json_types():
