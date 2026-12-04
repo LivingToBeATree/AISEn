@@ -52,7 +52,7 @@ DEFAULT_MIN_DESCRIPTION_CHARS = 50
 DEFAULT_TEMP_DIR = "data/temp"
 
 # Minimum wall-clock seconds between progress lines for long-running loops.
-DEFAULT_PROGRESS_EVERY = 5
+DEFAULT_PROGRESS_INTERVAL_SECONDS = 5
 DEFAULT_EMBED_CHUNK_SIZE = 5000
 
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
@@ -123,7 +123,7 @@ class Settings:
     insert_batch_size: int = DEFAULT_INSERT_BATCH_SIZE
     embed_batch_size: int = DEFAULT_EMBED_BATCH_SIZE
     embed_chunk_size: int = DEFAULT_EMBED_CHUNK_SIZE
-    progress_every: int = DEFAULT_PROGRESS_EVERY
+    progress_interval_seconds: int = DEFAULT_PROGRESS_INTERVAL_SECONDS
     min_description_chars: int = DEFAULT_MIN_DESCRIPTION_CHARS
     temp_dir: str = DEFAULT_TEMP_DIR
 
@@ -170,8 +170,8 @@ class Settings:
                 f"EMBED_DEVICE must be one of {', '.join(EMBED_DEVICES)} "
                 f"(got {self.embed_device!r})."
             )
-        if self.progress_every < 1:
-            problems.append("PROGRESS_EVERY must be >= 1 second.")
+        if self.progress_interval_seconds < 1:
+            problems.append("PROGRESS_INTERVAL_SECONDS must be >= 1 second.")
         if self.embed_chunk_size < 1:
             problems.append("EMBED_CHUNK_SIZE must be >= 1.")
         if not 1 <= self.insert_batch_size <= CHROMA_MAX_BATCH:
@@ -205,6 +205,13 @@ class Settings:
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
         """Build settings from a mapping (defaults to `os.environ`)."""
         source = os.environ if env is None else env
+        legacy_progress_value = source.get("PROGRESS_EVERY")
+        if legacy_progress_value is not None and legacy_progress_value.strip():
+            raise ValueError(
+                "PROGRESS_EVERY is no longer supported because it used to count "
+                "records, while progress timing is now measured in seconds. "
+                "Remove it and set PROGRESS_INTERVAL_SECONDS=<seconds>."
+            )
         return cls(
             model_name=_text(source, "EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL),
             embed_device=_text(source, "EMBED_DEVICE", DEFAULT_EMBED_DEVICE).lower(),
@@ -241,8 +248,8 @@ class Settings:
             embed_chunk_size=_number(
                 source, "EMBED_CHUNK_SIZE", DEFAULT_EMBED_CHUNK_SIZE, int
             ),
-            progress_every=_number(
-                source, "PROGRESS_EVERY", DEFAULT_PROGRESS_EVERY, int
+            progress_interval_seconds=_number(
+                source, "PROGRESS_INTERVAL_SECONDS", DEFAULT_PROGRESS_INTERVAL_SECONDS, int
             ),
             min_description_chars=_number(
                 source, "MIN_DESCRIPTION_CHARS", DEFAULT_MIN_DESCRIPTION_CHARS, int
