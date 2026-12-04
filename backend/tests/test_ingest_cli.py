@@ -15,11 +15,13 @@ nothing.
 import json
 import subprocess
 import sys
+import time
 from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
 
+from common.log import RunIdFilter
 from fakes import FakeRecord, make_metadata, write_documents
 from ingestion import harvest as harvest_module
 from ingestion import index as index_module
@@ -770,6 +772,66 @@ def test_main_reports_stage_local_durations_separately_from_run(tmp_path, monkey
     }
     assert durations == {"harvest": 2.0, "index": 3.0}
 
+def test_main_assigns_one_run_id_to_pipeline_and_heartbeat_records(
+    tmp_path, monkeypatch, caplog, ingest_settings
+):
+    data_dir = tmp_path / "data"
+    ingest_settings(
+        ingest_json_path=str(data_dir / "documents.json"),
+        temp_dir=str(data_dir / "temp"),
+    )
+    monkeypatch.setattr(ingest, "ingest_lock", lambda: nullcontext())
+    caplog.handler.addFilter(RunIdFilter())
+
+    def fake_harvest(**kwargs):
+        from ingestion.reporting import ProgressReporter
+
+        reporter = ProgressReporter("harvest", interval_s=0.01)
+        with reporter.heartbeat(lambda: (0, {"probe": "heartbeat"})):
+            time.sleep(0.04)
+        reporter.report(1, force=True)
+        kwargs["stats"].update({
+            "scanned": 1, "kept": 1, "dropped": {}, "dropped_total": 0,
+        })
+        return [{"title": "A"}]
+
+    monkeypatch.setattr(ingest, "harvest", fake_harvest)
+
+    with caplog.at_level("INFO"):
+        assert ingest.main(["--harvest", "--fresh"]) == 0
+        first_records = [
+            record for record in caplog.records if record.name == "aisen.ingest"
+        ]
+        first_ids = {getattr(record, "run_id", None) for record in first_records}
+        assert len(first_ids) == 1
+        first_id = next(iter(first_ids))
+        assert first_id
+
+        heartbeat_records = [
+            record for record in first_records
+            if record.threadName.startswith("aisen-progress-harvest")
+        ]
+        assert heartbeat_records
+        assert all(record.run_id == first_id for record in heartbeat_records)
+
+        caplog.clear()
+        assert ingest.main(["--harvest", "--fresh"]) == 0
+        second_records = [
+            record for record in caplog.records if record.name == "aisen.ingest"
+        ]
+        second_ids = {getattr(record, "run_id", None) for record in second_records}
+        assert len(second_ids) == 1
+        second_id = next(iter(second_ids))
+        assert second_id
+        assert second_id != first_id
+
+    history = [
+        json.loads(line)
+        for line in (data_dir / "history.json").read_text(encoding="utf-8").splitlines()
+    ]
+    assert [entry["run_id"] for entry in history] == [first_id, second_id]
+
+
 def test_run_marker_reports_interrupted_previous_stage(tmp_path, monkeypatch, caplog):
     import dataclasses
 
@@ -782,14 +844,22 @@ def test_run_marker_reports_interrupted_previous_stage(tmp_path, monkeypatch, ca
         ),
     )
 
-    reporting.begin_run(started_at="2026-12-01T00:00:00+00:00", stage="index")
+    reporting.begin_run(
+        started_at="2026-12-01T00:00:00+00:00",
+        stage="index",
+        run_id="dead-run-123",
+    )
     reporting.set_run_stage(
-        started_at="2026-12-01T00:00:00+00:00", stage="embedding"
+        started_at="2026-12-01T00:00:00+00:00",
+        stage="embedding",
+        run_id="dead-run-123",
     )
 
     with caplog.at_level("WARNING"):
         reporting.begin_run(
-            started_at="2026-12-02T00:00:00+00:00", stage="harvest"
+            started_at="2026-12-02T00:00:00+00:00",
+            stage="harvest",
+            run_id="new-run-456",
         )
 
     warning = next(
@@ -797,6 +867,7 @@ def test_run_marker_reports_interrupted_previous_stage(tmp_path, monkeypatch, ca
         if record.getMessage() == "previous ingestion run did not complete"
     )
     assert warning.event == "ingest_previous_run_incomplete"
+    assert warning.extra_data["previous_run_id"] == "dead-run-123"
     assert warning.extra_data["previous_started_at"] == "2026-12-01T00:00:00+00:00"
     assert warning.extra_data["previous_stage"] == "embedding"
     assert warning.extra_data["previous_status"] == "running"
@@ -806,6 +877,7 @@ def test_run_marker_reports_interrupted_previous_stage(tmp_path, monkeypatch, ca
     )
     assert marker == {
         "status": "running",
+        "run_id": "new-run-456",
         "started_at": "2026-12-02T00:00:00+00:00",
         "stage": "harvest",
     }
