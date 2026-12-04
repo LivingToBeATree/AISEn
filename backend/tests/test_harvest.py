@@ -590,7 +590,7 @@ def test_harvest_first_page_has_no_cursor_to_resume_from(tmp_path, monkeypatch):
 
     assert "resumptionToken" not in asked
 
-def test_harvest_accepts_a_custom_progress_every(tmp_path):
+def test_harvest_accepts_a_custom_progress_interval(tmp_path):
     records = [
         FakeRecord(make_metadata(f"J{i}", "a" * 60, url=f"http://x/{i}.pdf"))
         for i in range(5)
@@ -599,7 +599,7 @@ def test_harvest_accepts_a_custom_progress_every(tmp_path):
         tmp_path,
         target=10,
         records=records,
-        progress_every=2,
+        progress_interval_seconds=2,
     )
     assert len(items) == 5
 
@@ -674,7 +674,7 @@ def test_harvest_progress_is_time_based_and_checks_rejected_records(tmp_path, mo
         FakeRecord(make_metadata("Penilaian Sejawat", "b" * 100)),
     ]
     with caplog.at_level("INFO"):
-        harvest_into(tmp_path, target=10, records=records, progress_every=1)
+        harvest_into(tmp_path, target=10, records=records, progress_interval_seconds=1)
 
     lines = [
         record for record in caplog.records
@@ -968,7 +968,7 @@ def test_harvest_initial_sickle_request_has_heartbeat(tmp_path, monkeypatch, cap
     monkeypatch.setattr(harvest_module, "_default_records", blocked_default_records)
     try:
         with caplog.at_level("INFO"):
-            harvest_into(tmp_path, target=1, progress_every=0.1)
+            harvest_into(tmp_path, target=1, progress_interval_seconds=0.1)
     finally:
         logger.removeHandler(handler)
 
