@@ -1,39 +1,7 @@
-"""Shared structured logging for the API and ingestion pipeline.
+"""Structured logging shared by the API and ingestion pipeline.
 
-Progress cadence and accounting:
-- Long-running loops emit recurring progress on a wall-clock cadence (5 seconds
-  by default), not only after accepted items. Check the cadence for accepted,
-  rejected, deleted, duplicate, and unchanged records so quiet or
-  zero-acceptance workloads remain visibly alive.
-- Progress records use `stage`, `done`, `total`, `percent`, `rate_per_s`,
-  and `eta_s`. When the total is unknown, set `total`, `percent`, and
-  `eta_s` to null while continuing to report known counts. Counts are
-  integers; rates and durations are seconds-based numbers.
-- Resume records use the same progress fields and report reused work with
-  `reused`. Stage-completion records include `stage`, `status`, and
-  stage-local `duration_s`, measured from that stage's own start. Whole-run
-  duration is reported separately as `run_duration_s`.
-
-Event identity:
-- Every application log call supplies an explicit event from `EVENT_NAMES`.
-  Untagged third-party records use the stable `external_log` token. Event
-  identity comes from the event field, never from function names or message
-  wording.
-
-Ingestion run correlation:
-- Every log record emitted during one ingestion execution carries the same
-  unique `run_id`; a separate execution gets a different ID. The active
-  marker and successful history entry persist that ID, and a later
-  interrupted/failed-run warning exposes it as `previous_run_id`. Text
-  traceback continuation lines repeat the ID so grep extracts the full error.
-  API `request_id` remains request-scoped.
-
-Put event-specific fields in `extra_data`, never only in prose. JSON nests
-them under `data`; text flattens nested fields with dot-separated names.
-See backend/AGENTS.md for contributor notes.
-
-The terminal frame remains compact: [timestamp] [LEVEL] [logger]: phrase | k=v.
-JSON output is one object per line with a stable envelope.
+Provides UTC timestamps, registered event names, and matching text and JSON
+formatters for structured log records.
 """
 from __future__ import annotations
 import json
