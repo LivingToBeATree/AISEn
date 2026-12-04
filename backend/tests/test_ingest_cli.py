@@ -787,9 +787,10 @@ def test_main_assigns_one_run_id_to_pipeline_and_heartbeat_records(
     def fake_harvest(**kwargs):
         from ingestion.reporting import ProgressReporter
 
+        # ProgressReporter enforces a 100 ms minimum heartbeat interval.
         reporter = ProgressReporter("harvest", interval_s=0.01)
         with reporter.heartbeat(lambda: (0, {"probe": "heartbeat"})):
-            time.sleep(0.04)
+            time.sleep(0.15)
         reporter.report(1, force=True)
         kwargs["stats"].update({
             "scanned": 1, "kept": 1, "dropped": {}, "dropped_total": 0,
