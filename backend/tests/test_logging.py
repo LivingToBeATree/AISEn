@@ -134,10 +134,13 @@ def test_text_formatter_separates_traceback_with_an_actual_newline():
         record = make_record("Ingestion failed")
         record.exc_info = sys.exc_info()
 
+    record.run_id = "traceback-run-123"
     line = TextFormatter().format(record)
 
-    assert "\nTraceback (most recent call last):" in line
-
+    assert "\nrun_id=\"traceback-run-123\" | Traceback (most recent call last):" in line
+    traceback_lines = line.splitlines()[1:]
+    assert traceback_lines
+    assert all('run_id="traceback-run-123" | ' in part for part in traceback_lines)
 
 def test_text_encodes_values_without_losing_types():
     line = TextFormatter().format(
