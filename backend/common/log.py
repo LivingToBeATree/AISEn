@@ -140,7 +140,10 @@ def _event_name(record: logging.LogRecord) -> str:
         return "external_log"
     event = str(explicit)
     if event not in EVENT_NAMES:
-        raise ValueError(f"Unknown logging event token: {event!r}")
+        # Formatters must never discard an otherwise useful log record because
+        # of a typo. Preserve the bad token as data so it remains diagnosable.
+        record.invalid_event = event
+        return "external_log"
     return event
 
 def _timestamp(record: logging.LogRecord) -> str:
@@ -148,6 +151,9 @@ def _timestamp(record: logging.LogRecord) -> str:
 
 def _record_data(record: logging.LogRecord) -> dict[str, Any]:
     data = dict(getattr(record, "extra_data", None) or {})
+    invalid_event = getattr(record, "invalid_event", None)
+    if invalid_event is not None:
+        data.setdefault("invalid_event", invalid_event)
     for name in ("request_id", "method", "path", "status", "duration_ms", "documents",
                  "stage", "progress", "run_id", "rate_per_s", "eta_s", "percent", "done", "total"):
         value = getattr(record, name, None)
