@@ -195,8 +195,10 @@ def test_json_serializes_nested_pathlike_values():
 def test_unknown_event_falls_back_without_dropping_the_log_record():
     record = make_record(event="made_up_event")
 
-    payload = json.loads(JsonFormatter().format(record))
-    line = TextFormatter().format(make_record(event="made_up_event"))
+    with pytest.warns(RuntimeWarning, match="using external_log"):
+        payload = json.loads(JsonFormatter().format(record))
+    with pytest.warns(RuntimeWarning, match="using external_log"):
+        line = TextFormatter().format(make_record(event="made_up_event"))
 
     assert payload["event"] == "external_log"
     assert payload["data"]["invalid_event"] == "made_up_event"
