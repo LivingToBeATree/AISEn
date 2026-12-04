@@ -308,7 +308,7 @@ def _rebuild_journal_from_corpus(out: Path, journal: Path) -> tuple[int, int, bo
             )
         log.info(
             "harvest journal replacement complete",
-            extra={"extra_data": {
+            extra={"event": "harvest_journal_replacement_completed", "extra_data": {
                 "stage": "harvest_journal_replacement",
                 "scanned": int(previous_journal_stats.get("scanned") or 0),
                 "kept": old_journal_kept,
@@ -318,7 +318,7 @@ def _rebuild_journal_from_corpus(out: Path, journal: Path) -> tuple[int, int, bo
         )
         log.info(
             "harvest journal rebuild complete",
-            extra={"extra_data": {
+            extra={"event": "harvest_journal_rebuild_completed", "extra_data": {
                 "stage": "harvest_journal_rebuild",
                 "scanned": len(items),
                 "kept": len(known),
@@ -336,7 +336,7 @@ def _rebuild_journal_from_corpus(out: Path, journal: Path) -> tuple[int, int, bo
             discarded["corpus_unreadable"] = len(existing)
         log.warning(
             "harvest journal discarded, corpus unreadable",
-            extra={"extra_data": {
+            extra={"event": "harvest_journal_discarded_unreadable", "extra_data": {
                 "stage": "harvest_journal_rebuild",
                 "reason": "oai_sync_pending.json",
                 "scanned": int(previous_journal_stats.get("scanned") or 0),
@@ -432,7 +432,7 @@ def harvest(
         if discarded:
             log.info(
                 "harvest journal discarded",
-                extra={"extra_data": {
+                extra={"event": "harvest_journal_discarded_reset", "extra_data": {
                     "stage": "harvest_journal_reset",
                     "scanned": len(discarded),
                     "kept": 0,
@@ -477,7 +477,7 @@ def harvest(
         if dropped:
             log.warning(
                 "harvest resume drop accounting reconciled",
-                extra={"extra_data": {
+                extra={"event": "harvest_resume_accounting_reconciled", "extra_data": {
                     "expected_dropped": expected_dropped,
                     "recorded_dropped": recorded_dropped,
                 }},
@@ -520,7 +520,7 @@ def harvest(
         _write(out, json.dumps(items, ensure_ascii=False, indent=2))
         log.info(
             "harvest complete",
-            extra={"extra_data": {
+            extra={"event": "harvest_completed", "extra_data": {
                 "valid": len(items),
                 "scanned": scanned,
                 "kept": len(items),
@@ -597,7 +597,7 @@ def harvest(
                 break
             except NoRecordsMatch:
                 # The repository answers an exhausted offset with an <error>.
-                log.info("harvest reached the end of the list")
+                log.info("harvest reached the end of the list", extra={"event": "harvest_end_of_list"})
                 break
 
             scanned += 1
@@ -618,7 +618,7 @@ def harvest(
                     identifier = ""
                 log.warning(
                     "harvest skipped record",
-                    extra={"extra_data": {
+                    extra={"event": "harvest_record_metadata_parse_failed", "extra_data": {
                         "id": identifier or "-",
                         "reason": "{}: {}".format(type(error).__name__, error),
                     }},
@@ -645,7 +645,7 @@ def harvest(
                 dropped["parse_error"] = dropped.get("parse_error", 0) + 1
                 log.warning(
                     "harvest skipped record",
-                    extra={"extra_data": {
+                    extra={"event": "harvest_record_conversion_failed", "extra_data": {
                         "id": identifier or "-",
                         "reason": "{}: {}".format(type(error).__name__, error),
                     }},
@@ -692,7 +692,7 @@ def harvest(
 
     log.info(
         "harvest complete",
-        extra={"extra_data": {
+        extra={"event": "harvest_completed", "extra_data": {
             "valid": len(items),
             "scanned": scanned,
             "kept": len(items),
