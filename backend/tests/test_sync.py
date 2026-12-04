@@ -742,7 +742,7 @@ def test_sync_initial_oai_requests_have_heartbeats(tmp_path, monkeypatch):
     from threading import Event
     monkeypatch.setattr(
         ingestion_settings, "_current",
-        dataclasses.replace(ingestion_settings.get(), progress_every=0.1),
+        dataclasses.replace(ingestion_settings.get(), progress_interval_seconds=0.1),
     )
     identify_seen = Event()
     list_records_seen = Event()
