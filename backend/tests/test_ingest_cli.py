@@ -12,6 +12,7 @@ If ``main`` moves, the patches stop biting and the tests stay green while provin
 nothing.
 """
 
+import ast
 import json
 import subprocess
 import sys
@@ -21,7 +22,7 @@ from pathlib import Path
 
 import pytest
 
-from common.log import RunIdFilter
+from common.log import EVENT_NAMES, RunIdFilter
 from fakes import FakeRecord, make_metadata, write_documents
 from ingestion import harvest as harvest_module
 from ingestion import index as index_module
@@ -954,3 +955,39 @@ def test_run_summary_compares_corpus_fingerprints(tmp_path, monkeypatch):
     assert second["corpus_hash"] == "corpus-b"
     assert second["previous_corpus_hash"] == "corpus-a"
     assert second["corpus_changed"] is True
+
+
+# Event names used by application call sites must belong to the shared registry.
+def test_application_event_literals_are_registered():
+    backend_root = Path(__file__).resolve().parents[1]
+    unregistered: list[tuple[str, str]] = []
+
+    def string_literals(node: ast.AST) -> set[str]:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return {node.value}
+        if isinstance(node, (ast.Dict, ast.List, ast.Tuple, ast.Set)):
+            values: set[str] = set()
+            for child in ast.iter_child_nodes(node):
+                values.update(string_literals(child))
+            return values
+        if isinstance(node, ast.IfExp):
+            return string_literals(node.body) | string_literals(node.orelse)
+        return set()
+
+    for source_path in backend_root.rglob("*.py"):
+        if "__pycache__" in source_path.parts:
+            continue
+        try:
+            tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
+        except (OSError, SyntaxError):
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Dict):
+                continue
+            for key, value in zip(node.keys, node.values):
+                if isinstance(key, ast.Constant) and key.value == "event":
+                    for event in string_literals(value):
+                        if event not in EVENT_NAMES:
+                            unregistered.append((str(source_path.relative_to(backend_root)), event))
+
+    assert unregistered == []
