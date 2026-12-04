@@ -306,15 +306,12 @@ def test_harvest_does_not_resume_a_journal_an_interrupted_sync_left_stale(
 
 
 def test_harvest_warns_when_the_rebuild_discards_an_unreadable_corpus(
-    tmp_path, ingest_settings, caplog
+    tmp_path, monkeypatch, caplog
 ):
     # An unreadable corpus rebuilds to an empty journal just like a corpus that
     # is genuinely empty, so the destructive case must be distinguishable in the
     # log: it discarded every record the journal held.
-    settings = ingest_settings(
-        ingest_json_path=str(tmp_path / "clean.json"),
-        temp_dir=str(tmp_path / "temp"),
-    )
+    settings = _harvest_settings(tmp_path, monkeypatch)
     withdrawn = _corpus_item("Withdrawn", "oai:test:delete")
     kept = _corpus_item("Kept", "oai:test:kept")
     (tmp_path / "clean.json").write_text("not json at all", encoding="utf-8")
@@ -333,10 +330,18 @@ def test_harvest_warns_when_the_rebuild_discards_an_unreadable_corpus(
     assert len(warnings) == 1
     assert warnings[0].levelname == "WARNING"
     assert warnings[0].extra_data == {
+        "stage": "harvest_journal_rebuild",
         "reason": "oai_sync_pending.json",
-        "records": 2,
+        "scanned": 2,
+        "kept": 0,
+        "dropped": {"corpus_unreadable": 2},
+        "dropped_total": 2,
+        "source_readable": False,
     }
-
+    assert (
+        warnings[0].extra_data["scanned"]
+        == warnings[0].extra_data["kept"] + warnings[0].extra_data["dropped_total"]
+    )
 
 def test_harvest_ignoring_a_stale_journal_keeps_the_cursor(
     tmp_path, monkeypatch, ingest_settings
@@ -612,8 +617,17 @@ def test_harvest_fresh_logs_the_discarded_journal(tmp_path, caplog):
         if record.getMessage() == "harvest journal discarded"
     ]
     assert discarded
-    assert discarded[0].extra_data == {"records": 2}
-
+    assert discarded[0].extra_data == {
+        "stage": "harvest_journal_reset",
+        "scanned": 2,
+        "kept": 0,
+        "dropped": {"fresh_reset": 2},
+        "dropped_total": 2,
+    }
+    assert (
+        discarded[0].extra_data["scanned"]
+        == discarded[0].extra_data["kept"] + discarded[0].extra_data["dropped_total"]
+    )
 
 def test_harvest_fresh_without_a_journal_is_silent(tmp_path, caplog):
     with caplog.at_level("INFO"):

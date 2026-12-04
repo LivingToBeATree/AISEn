@@ -48,13 +48,18 @@ def test_harvest_skipped_count_reaches_the_run_summary(tmp_path, monkeypatch, in
     assert entry["records_harvested"] == 1
 
 
-def test_main_persists_greppable_oai_record_failure(
-    tmp_path, monkeypatch, caplog, ingest_settings
-):
+def test_main_persists_greppable_oai_record_failure(tmp_path, monkeypatch, caplog):
+    import dataclasses
+
     data_dir = tmp_path / "data"
-    ingest_settings(
-        ingest_json_path=str(data_dir / "documents.json"),
-        temp_dir=str(data_dir / "temp"),
+    monkeypatch.setattr(
+        ingestion_settings,
+        "_current",
+        dataclasses.replace(
+            ingestion_settings.get(),
+            ingest_json_path=str(data_dir / "documents.json"),
+            temp_dir=str(data_dir / "temp"),
+        ),
     )
     monkeypatch.setattr(ingest, "ingest_lock", lambda: nullcontext())
 
@@ -81,7 +86,10 @@ def test_main_persists_greppable_oai_record_failure(
     ]
     assert len(blocked_logs) == 1
     assert blocked_logs[0].extra_data["code"] == "OAI_RECORD_BLOCKED"
-
+    assert blocked_logs[0].extra_data["scanned"] == 1
+    assert blocked_logs[0].extra_data["kept"] == 0
+    assert blocked_logs[0].extra_data["dropped_total"] == 1
+    assert blocked_logs[0].extra_data["blocked_reason"] == "blocked"
 
 def test_successful_sync_clears_previous_oai_failure_marker(
     tmp_path, monkeypatch, ingest_settings
@@ -287,12 +295,36 @@ def test_main_sync_commits_checkpoint_after_chroma_changes(tmp_path, monkeypatch
     assert sync_complete.extra_data["skipped"] == 3
 
 
-def test_failed_run_does_not_touch_history(
-    tmp_path, monkeypatch, caplog, ingest_settings
-):
+def test_failed_run_does_not_touch_history(tmp_path, monkeypatch, caplog):
     # The incident this guards: a traceback scrolls past and a --rm container
     # takes the only copy with it, so nothing says the run failed.
-    ingest_settings(ingest_json_path=str(tmp_path / "d.json"))
+    import dataclasses
+
+    monkeypatch.setattr(
+        ingestion_settings,
+        "_current",
+        dataclasses.replace(
+            ingestion_settings.get(), ingest_json_path=str(tmp_path / "d.json")
+        ),
+    )
+
+    class LockThatChecksFailureMarker:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, traceback):
+            if exc_type is not None:
+                marker = json.loads(
+                    (tmp_path / "ingest_in_progress.json").read_text(
+                        encoding="utf-8"
+                    )
+                )
+                assert marker["status"] == "failed"
+            return False
+
+    monkeypatch.setattr(
+        ingest, "ingest_lock", lambda: LockThatChecksFailureMarker()
+    )
 
     def boom(**kwargs):
         raise TypeError("sequence item 1: expected str instance, NoneType found")
@@ -314,7 +346,12 @@ def test_failed_run_does_not_touch_history(
     # A failure must not be appended: /ready reads the last line as the state of
     # the data, and a failed run produced none.
     assert not (tmp_path / "history.json").exists()
-
+    run_marker = json.loads(
+        (tmp_path / "ingest_in_progress.json").read_text(encoding="utf-8")
+    )
+    assert run_marker["status"] == "failed"
+    assert run_marker["stage"] == "harvest"
+    assert run_marker["error"].startswith("TypeError: sequence item 1")
 
 def test_successful_run_records_what_it_resumed_from(
     tmp_path, monkeypatch, ingest_settings
@@ -345,11 +382,18 @@ def test_successful_run_records_what_it_resumed_from(
     assert entry["resume_from"] == {"records": 2, "scanned": 812}
 
 
-def test_fresh_run_records_no_resume_state(tmp_path, monkeypatch, ingest_settings):
+def test_fresh_run_records_no_resume_state(tmp_path, monkeypatch):
+    import dataclasses
+
     data_dir = tmp_path / "data"
-    ingest_settings(
-        ingest_json_path=str(data_dir / "d.json"),
-        temp_dir=str(data_dir / "temp"),
+    monkeypatch.setattr(
+        ingestion_settings,
+        "_current",
+        dataclasses.replace(
+            ingestion_settings.get(),
+            ingest_json_path=str(data_dir / "d.json"),
+            temp_dir=str(data_dir / "temp"),
+        ),
     )
     monkeypatch.setattr(ingest, "harvest", lambda **kwargs: [{"title": "A"}])
 
@@ -357,7 +401,7 @@ def test_fresh_run_records_no_resume_state(tmp_path, monkeypatch, ingest_setting
 
     entry = json.loads((data_dir / "history.json").read_text(encoding="utf-8"))
     assert entry["resume_from"] is None
-
+    assert not (data_dir / "ingest_in_progress.json").exists()
 
 # ---------- locking: ingest_lock makes main single-writer ----------
 def test_ingest_lock_refuses_a_second_writer(tmp_path):
