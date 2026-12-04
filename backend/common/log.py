@@ -14,6 +14,11 @@ Progress convention for long-running work:
   null. Stage completion uses `stage`, `status`, and stage-local
   `duration_s`, measured from that stage's own start. Run duration is a
   separate `run_duration_s` value.
+- **R9:** Every application log call supplies an explicit event from
+  `EVENT_NAMES`. Untagged third-party records use the stable `external_log`
+  token; event names never derive from function names or message wording.
+- **R10:** Run-scoped correlation IDs are explicitly out of scope for this
+  change. Request IDs remain available for API request tracing.
 - Put event-specific fields in extra_data, never only in prose. JSON nests them
   under data; text flattens nested fields with dot-separated names.
 See backend/AGENTS.md for contributor notes.
@@ -31,6 +36,67 @@ from pathlib import Path
 from typing import Any
 from common.config import SETTINGS
 
+
+# Closed application event vocabulary. Keep messages free to change independently.
+EVENT_NAMES = frozenset({
+    "external_log",
+    "ingest_started",
+    "stage_started",
+    "stage_completed",
+    "ingest_refused",
+    "oai_sync_blocked",
+    "ingest_failed",
+    "ingest_completed",
+    "ingest_previous_run_incomplete",
+    "ingest_previous_run_failed",
+    "resume",
+    "ingest_progress",
+    "harvest_journal_replacement_completed",
+    "harvest_journal_rebuild_completed",
+    "harvest_journal_discarded_unreadable",
+    "harvest_journal_discarded_reset",
+    "harvest_resume_accounting_reconciled",
+    "harvest_completed",
+    "harvest_end_of_list",
+    "harvest_record_metadata_parse_failed",
+    "harvest_record_conversion_failed",
+    "index_resume_restarted",
+    "index_up_to_date",
+    "embedding_started",
+    "embedding_device_resolved",
+    "index_completed",
+    "index_upsert_completed",
+    "ingest_failure_marker_write_failed",
+    "journal_read_completed",
+    "oai_sync_granularity_changed",
+    "oai_sync_baseline_anchored",
+    "oai_sync_baseline_datestamps_unavailable",
+    "oai_sync_window_restarted",
+    "oai_sync_deleted_record_headers_unavailable",
+    "oai_sync_record_skipped",
+    "oai_sync_no_records_match",
+    "oai_sync_completed",
+    "ingest_lock_unavailable",
+    "service_configuration",
+    "service_database_opening",
+    "service_database_ready",
+    "service_collection_empty",
+    "service_collection_metric_mismatch",
+    "service_collection_model_mismatch",
+    "service_model_loading",
+    "service_model_ready",
+    "service_llm_summaries_disabled",
+    "service_llm_summaries_enabled",
+    "service_request_failed",
+    "service_request_completed",
+    "service_unhandled_error",
+    "service_citations_dropped",
+    "service_llm_timeout",
+    "service_llm_failed",
+    "service_llm_unexpected_failure",
+    "service_search_completed",
+})
+
 _OWNED = "_aisen_handler"
 
 def _service_name(name: str) -> str:
@@ -39,13 +105,12 @@ def _service_name(name: str) -> str:
 
 def _event_name(record: logging.LogRecord) -> str:
     explicit = getattr(record, "event", None)
-    if explicit:
-        return str(explicit)
-    # Never derive schema from prose: wording edits must not rename events.
-    # The call-site function is stable across message edits and more specific
-    # than grouping every message from a service under one severity token.
-    function = getattr(record, "funcName", "") or "log"
-    return f"{_service_name(record.name)}_{function.lower()}"
+    if not explicit:
+        return "external_log"
+    event = str(explicit)
+    if event not in EVENT_NAMES:
+        raise ValueError(f"Unknown logging event token: {event!r}")
+    return event
 
 def _timestamp(record: logging.LogRecord) -> str:
     return datetime.fromtimestamp(record.created, timezone.utc).isoformat(timespec="milliseconds")
