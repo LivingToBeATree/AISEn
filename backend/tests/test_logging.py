@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import logging
 from datetime import datetime, timezone
-from pathlib import PurePosixPath, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import pytest
 
 from common.log import (
-    JsonFormatter, RunIdFilter, TextFormatter, new_run_id, reset_run_id, set_run_id,
+    EVENT_NAMES, JsonFormatter, RunIdFilter, TextFormatter, new_run_id, reset_run_id, set_run_id,
 )
 
 
@@ -191,9 +192,16 @@ def test_json_serializes_nested_pathlike_values():
 
 
 
-def test_json_rejects_event_outside_closed_vocabulary():
-    with pytest.raises(ValueError, match="Unknown logging event token"):
-        JsonFormatter().format(make_record(event="made_up_event"))
+def test_unknown_event_falls_back_without_dropping_the_log_record():
+    record = make_record(event="made_up_event")
+
+    payload = json.loads(JsonFormatter().format(record))
+    line = TextFormatter().format(make_record(event="made_up_event"))
+
+    assert payload["event"] == "external_log"
+    assert payload["data"]["invalid_event"] == "made_up_event"
+    assert 'event="external_log"' in line
+    assert 'invalid_event="made_up_event"' in line
 
 
 def test_log_formatters_still_reject_unknown_non_json_types():
@@ -228,3 +236,39 @@ def test_separate_ingestion_runs_receive_distinct_ids():
     assert first != second
     assert len(first) == 32
     assert len(second) == 32
+
+
+
+def test_application_event_literals_are_registered():
+    backend_root = Path(__file__).resolve().parents[1]
+    unregistered: list[tuple[str, str]] = []
+
+    def string_literals(node: ast.AST) -> set[str]:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return {node.value}
+        if isinstance(node, (ast.Dict, ast.List, ast.Tuple, ast.Set)):
+            values: set[str] = set()
+            for child in ast.iter_child_nodes(node):
+                values.update(string_literals(child))
+            return values
+        if isinstance(node, ast.IfExp):
+            return string_literals(node.body) | string_literals(node.orelse)
+        return set()
+
+    for source_path in backend_root.rglob("*.py"):
+        if "__pycache__" in source_path.parts:
+            continue
+        try:
+            tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
+        except (OSError, SyntaxError):
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Dict):
+                continue
+            for key, value in zip(node.keys, node.values):
+                if isinstance(key, ast.Constant) and key.value == "event":
+                    for event in string_literals(value):
+                        if event not in EVENT_NAMES:
+                            unregistered.append((str(source_path.relative_to(backend_root)), event))
+
+    assert unregistered == []
