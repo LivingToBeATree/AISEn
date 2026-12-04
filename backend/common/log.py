@@ -18,8 +18,11 @@ Progress convention for long-running work:
   `EVENT_NAMES`. Untagged third-party records use the stable `external_log`
   token; event names never derive from function names or message wording.
 - **R10:** Every log record emitted during one ingestion execution carries
-  the same unique `run_id`; a separate execution gets a different ID. API
-  `request_id` remains request-scoped.
+  the same unique `run_id`; a separate execution gets a different ID. The
+  active marker and successful history entry persist that ID, and a later
+  interrupted/failed-run warning exposes it as `previous_run_id`. Text
+  traceback continuation lines repeat the ID so grep extracts the full error.
+  API `request_id` remains request-scoped.
 - Put event-specific fields in extra_data, never only in prose. JSON nests them
   under data; text flattens nested fields with dot-separated names.
 See backend/AGENTS.md for contributor notes.
