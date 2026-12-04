@@ -98,7 +98,10 @@ def test_harvest_journal_preserves_oai_datestamp(tmp_path):
 
 
 def test_harvest_stops_at_target(tmp_path):
-    records = [FakeRecord(make_metadata(f"J{i}", "a" * 60)) for i in range(10)]
+    records = [
+        FakeRecord(make_metadata(f"J{i}", "a" * 60, url=f"http://x/{i}.pdf"))
+        for i in range(10)
+    ]
     assert len(harvest_into(tmp_path, target=3, records=records)) == 3
 
 
@@ -177,7 +180,10 @@ def test_harvest_skipped_count_reaches_the_run_summary(tmp_path, monkeypatch):
 
 
 def test_harvest_journals_records_and_writes_output(tmp_path):
-    records = [FakeRecord(make_metadata(f"J{i}", "a" * 60)) for i in range(3)]
+    records = [
+        FakeRecord(make_metadata(f"J{i}", "a" * 60, url=f"http://x/{i}.pdf"))
+        for i in range(3)
+    ]
 
     harvest_into(tmp_path, target=10, records=records)
 
@@ -2465,7 +2471,10 @@ def test_encode_in_chunks_makes_one_call_per_chunk(tmp_path):
 
 
 def test_harvest_accepts_a_custom_progress_every(tmp_path):
-    records = [FakeRecord(make_metadata(f"J{i}", "a" * 60)) for i in range(5)]
+    records = [
+        FakeRecord(make_metadata(f"J{i}", "a" * 60, url=f"http://x/{i}.pdf"))
+        for i in range(5)
+    ]
     items = harvest_into(
         tmp_path,
         target=10,
@@ -3791,7 +3800,7 @@ def test_journal_replacement_accounts_for_old_records_absent_from_corpus(
     assert data["kept"] == 1
     assert data["dropped"] == {
         "absent_from_corpus": 1,
-        "missing_identifier": 1,
+        "missing_identity": 1,
     }
     assert data["dropped_total"] == 2
     assert data["scanned"] == data["kept"] + data["dropped_total"]
