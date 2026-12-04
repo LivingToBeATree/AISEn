@@ -17,8 +17,9 @@ Progress convention for long-running work:
 - **R9:** Every application log call supplies an explicit event from
   `EVENT_NAMES`. Untagged third-party records use the stable `external_log`
   token; event names never derive from function names or message wording.
-- **R10:** Run-scoped correlation IDs are explicitly out of scope for this
-  change. Request IDs remain available for API request tracing.
+- **R10:** Every log record emitted during one ingestion execution carries
+  the same unique `run_id`; a separate execution gets a different ID. API
+  `request_id` remains request-scoped.
 - Put event-specific fields in extra_data, never only in prose. JSON nests them
   under data; text flattens nested fields with dot-separated names.
 See backend/AGENTS.md for contributor notes.
