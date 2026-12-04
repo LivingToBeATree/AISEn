@@ -77,7 +77,7 @@ class ProgressReporter:
                 data.update(extra)
             self.logger.info(
                 self.message,
-                extra={"event": f"{self.stage}_progress", "extra_data": data},
+                extra={"event": "ingest_progress", "extra_data": data},
             )
             self.last_logged = now
             return True
