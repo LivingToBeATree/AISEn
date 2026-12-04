@@ -483,6 +483,9 @@ hang:
   `dropped.deleted=2`; JSON keeps the same nested structure and native types.
   Unknown non-JSON values fail explicitly rather than being silently stringified.
   Set `LOG_FORMAT=json` when a collector is reading the logs.
+- **Event identity.** Every application log call supplies an explicit event token from the closed `EVENT_NAMES` registry in `common/log.py`. Event identity is defined by that token, not by the logger name, function name, or rendered message. Records without an event use `external_log`. An unrecognized token is retained as `invalid_event` data, emitted under `external_log`, and accompanied by a warning rather than causing the record to be dropped.
+- **Ingestion run correlation.** Each ingestion execution gets a unique `run_id`, and every log record emitted in that execution carries the same value. Text traceback continuation lines repeat the identifier, so a run's full output can be isolated with one search. The active run marker and successful entry in `data/history.json` persist the identifier. When a later execution detects that the preceding run ended before completion, its warning includes the earlier identifier as `previous_run_id`. Each new execution gets a different ID. API `request_id` remains scoped to an individual request and is independent of the ingestion run ID.
+- **Structured event data.** Put event-specific values in `extra_data`, not only in the human-readable message. JSON output stores these values under the `data` object; text output renders them as key/value pairs and flattens nested objects with dot-separated names. Numbers and booleans remain typed values in JSON, and strings use JSON escaping in text output.
 - **One writer.** `ingest.py` takes the `flock` through `locking.ingest_lock` on `data/temp/.ingest.lock`; a second
   run exits immediately with `another ingest is already running (pid …)`
   instead of interleaving a delete with the other run's inserts.
