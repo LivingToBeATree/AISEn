@@ -510,7 +510,7 @@ async def _summarize(query: str, results: list[SearchResult]) -> str:
         log.warning("LLM failed", extra={"event": "service_llm_failed", "extra_data": {"reason": str(exc)}})
         raise SummaryError(str(exc)) from exc
     except Exception:
-        log.exception("LLM failed", extra={"event": "service_llm_failed", "extra_data": {"reason": "unexpected error"}})
+        log.exception("LLM failed", extra={"event": "service_llm_unexpected_failure", "extra_data": {"reason": "unexpected error"}})
         raise SummaryError("Ringkasan gagal dibuat. Coba lagi.") from None
 
 
