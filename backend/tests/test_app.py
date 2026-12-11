@@ -1,12 +1,16 @@
 import json
 import time
+from pathlib import Path
 
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 from google.genai import errors as genai_errors
 
-from service import app
+from common import bookkeeping
+from common.config import SETTINGS
+from ingestion import paths as ingestion_paths
+from service import app, watch
 from service.app import app as api
 
 
@@ -55,9 +59,11 @@ def make_client(distances, summarize=None, metadatas=None, raise_server_exceptio
 
 @pytest.fixture(autouse=True)
 def _no_history(monkeypatch, tmp_path):
-    """Keep /ready deterministic: never read a real data/history.json."""
-    monkeypatch.setattr(app, "HISTORY_PATH", tmp_path / "history.json")
-    monkeypatch.setattr(app, "OAI_SYNC_FAILURE_PATH", tmp_path / "oai_sync_failure.json")
+    """Keep /ready deterministic: never read the live TEMP_DIR bookkeeping."""
+    bookkeeping = tmp_path / "temp"
+    monkeypatch.setattr(app, "BOOKKEEPING_DIR", bookkeeping)
+    monkeypatch.setattr(app, "HISTORY_PATH", bookkeeping / "history.json")
+    monkeypatch.setattr(app, "OAI_SYNC_FAILURE_PATH", bookkeeping / "oai_sync_failure.json")
 
 
 # ---------- input validation ----------
@@ -579,6 +585,123 @@ def test_ready_without_history_has_no_last_ingest(tmp_path, monkeypatch):
     assert body["last_ingest"] is None
 
 
+# ---------- run bookkeeping follows TEMP_DIR ----------
+def test_app_and_ingestion_share_one_definition_of_the_bookkeeping_paths():
+    # The serving image ships no `ingestion/` package, so these used to be two
+    # spellings kept honest by a test. They now come from one module: assert the
+    # API constants and `ingestion.paths` both equal that module's answer, and
+    # read the filenames from it rather than re-spelling them here.
+    base = app.BOOKKEEPING_DIR
+
+    assert app.HISTORY_PATH == bookkeeping.history_path(base)
+    assert app.HISTORY_PATH == ingestion_paths.history_path(base)
+    assert app.OAI_SYNC_FAILURE_PATH == bookkeeping.sync_failure_path(base)
+    assert app.OAI_SYNC_FAILURE_PATH == ingestion_paths.sync_failure_path(base)
+    assert app.HISTORY_PATH == base / bookkeeping.HISTORY_FILENAME
+    assert app.OAI_SYNC_FAILURE_PATH == base / bookkeeping.SYNC_FAILURE_FILENAME
+
+
+def test_bookkeeping_paths_resolve_under_temp_dir_default_and_explicit(tmp_path):
+    # One place pins all three names: the default (configured `TEMP_DIR`) and an
+    # explicit override, for the shared module and both callers.
+    default_dir = Path(SETTINGS.temp_dir)
+    scratch = tmp_path / "scratch"
+
+    for temp_dir, base in ((None, default_dir), (scratch, scratch)):
+        assert bookkeeping.history_path(temp_dir) == base / bookkeeping.HISTORY_FILENAME
+        assert bookkeeping.run_marker_path(temp_dir) == base / bookkeeping.RUN_MARKER_FILENAME
+        assert bookkeeping.sync_failure_path(temp_dir) == base / bookkeeping.SYNC_FAILURE_FILENAME
+        assert ingestion_paths.history_path(temp_dir) == base / bookkeeping.HISTORY_FILENAME
+        assert ingestion_paths.run_marker_path(temp_dir) == base / bookkeeping.RUN_MARKER_FILENAME
+        assert ingestion_paths.sync_failure_path(temp_dir) == base / bookkeeping.SYNC_FAILURE_FILENAME
+
+
+def test_temp_dir_env_puts_ready_and_cli_on_the_same_marker_file(tmp_path, monkeypatch):
+    # Compose sets `TEMP_DIR` and bind-mounts one `../data` for both services,
+    # so the marker the CLI writes must be the file `/ready` reads. Both resolve
+    # through `common/bookkeeping.py`; reload with the env value in place, the
+    # order Compose starts a process, and assert the two agree.
+    import importlib
+
+    from common import config as settings
+
+    temp_dir = tmp_path / "compose-temp"
+    monkeypatch.setenv("TEMP_DIR", str(temp_dir))
+    try:
+        importlib.reload(settings)
+        reloaded = importlib.reload(app)
+
+        assert reloaded.OAI_SYNC_FAILURE_PATH == bookkeeping.sync_failure_path(temp_dir)
+        assert reloaded.OAI_SYNC_FAILURE_PATH == ingestion_paths.sync_failure_path(temp_dir)
+        assert reloaded.OAI_SYNC_FAILURE_PATH == temp_dir / bookkeeping.SYNC_FAILURE_FILENAME
+    finally:
+        monkeypatch.delenv("TEMP_DIR", raising=False)
+        importlib.reload(settings)
+        importlib.reload(app)
+
+
+
+def test_ready_reports_last_ingest_wherever_history_path_points(tmp_path, monkeypatch):
+    # `/ready` follows the configured path, not a hardcoded `data/` location.
+    elsewhere = tmp_path / "scratch-temp"
+    elsewhere.mkdir()
+    history = elsewhere / "history.json"
+    history.write_text(
+        '{"status": "ok", "records_harvested": 42, "resume_from": null}\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(app, "HISTORY_PATH", history)
+
+    body = make_client([0.1]).get("/ready").json()
+
+    assert body["problems"] == []
+    assert body["last_ingest"]["records_harvested"] == 42
+
+
+# ---------- the sync-failure marker end to end ----------
+def test_real_marker_file_drives_ready_and_watcher_end_to_end(tmp_path, monkeypatch):
+    # commit 1c02f30 moved `oai_sync_failure.json` from the ingest JSON's parent
+    # to `TEMP_DIR`, behind `common/bookkeeping.py`. Nothing proved afterwards
+    # that the file the CLI writes is the one `/ready` reads and the watcher
+    # alerts on: every watcher test handed a dict straight to
+    # `_observe_sync_failure`. This drives a real file through the chain.
+    temp_dir = tmp_path / "temp"
+    temp_dir.mkdir()
+    monkeypatch.setattr(app, "BOOKKEEPING_DIR", temp_dir)
+    monkeypatch.setattr(app, "OAI_SYNC_FAILURE_PATH", bookkeeping.sync_failure_path(temp_dir))
+    monkeypatch.setattr(app, "HISTORY_PATH", bookkeeping.history_path(temp_dir))
+
+    marker = temp_dir / bookkeeping.SYNC_FAILURE_FILENAME
+    # Exactly what `_write_sync_failure` in `ingestion/sync_state.py` writes.
+    written = {
+        "status": "blocked",
+        "kind": "oai_record",
+        "error_type": "OAIRecordError",
+        "error": "OAI_RECORD_BLOCKED: broken record",
+        "occurred_at": "2026-12-01T00:00:00+00:00",
+    }
+    marker.write_text(json.dumps(written, indent=2) + "\n", encoding="utf-8")
+
+    body = make_client([0.1]).get("/ready").json()
+    assert body["problems"] == []
+    assert body["oai_sync_failure"] == written
+
+    messages = []
+    monkeypatch.setattr(watch, "notify", messages.append)
+
+    signature = watch._observe_sync_failure(body["oai_sync_failure"], None)
+    assert signature is not None
+    assert len(messages) == 1 and "BLOCKED" in messages[0]
+
+    # A successful sync unlinks the marker (`_clear_sync_failure`).
+    marker.unlink()
+    body = make_client([0.1]).get("/ready").json()
+    assert body["oai_sync_failure"] is None
+
+    assert watch._observe_sync_failure(body["oai_sync_failure"], signature) is None
+    assert len(messages) == 2 and "cleared" in messages[1].lower()
+
+
 def test_request_id_is_echoed():
     response = make_client([0.1]).get("/health", headers={"X-Request-ID": "abc123"})
     assert response.headers["X-Request-ID"] == "abc123"
@@ -642,3 +765,66 @@ def test_load_model_passes_the_resolved_device(monkeypatch):
 
     assert recorded["device"] == "cuda"
     assert isinstance(target.state.model, RecordingTransformer)
+
+
+def test_load_model_logs_the_model_window(monkeypatch, caplog):
+    # The operator needs both numbers where the model is loaded: the window
+    # `encode()` truncates at, and the encoder's positional budget.
+    import sys
+    from types import SimpleNamespace
+
+    class WindowTransformer:
+        def __init__(self, name, device=None):
+            self.max_seq_length = 128
+
+        class _AutoModel:
+            class _Config:
+                max_position_embeddings = 514
+
+            config = _Config()
+
+        auto_model = _AutoModel()
+
+        def __getitem__(self, index):
+            return self
+
+    monkeypatch.setitem(
+        sys.modules,
+        "sentence_transformers",
+        SimpleNamespace(SentenceTransformer=WindowTransformer),
+    )
+    monkeypatch.setattr(app, "resolve_device", lambda requested: "cpu")
+
+    target = SimpleNamespace(state=SimpleNamespace())
+    with caplog.at_level("INFO"):
+        app._load_model(target)
+
+    record = next(
+        r for r in caplog.records if r.getMessage() == "model ready"
+    )
+    assert record.extra_data["max_seq_length"] == 128
+    assert record.extra_data["max_position_embeddings"] == 514
+
+
+def test_ready_reports_the_model_window(monkeypatch):
+    # The pair is set once at load; /ready only reads it back.
+    client = make_client([0.1])
+    monkeypatch.setattr(app.app.state, "model_window", (128, 514), raising=False)
+
+    body = client.get("/ready").json()
+
+    assert body["max_seq_length"] == 128
+    assert body["max_position_embeddings"] == 514
+
+
+def test_ready_reports_null_model_window_when_not_set(monkeypatch):
+    # Code that assigns `app.state.model` directly never sets the pair; both
+    # keys must still be present, null, and must not make readiness fail.
+    client = make_client([0.1])
+    monkeypatch.delattr(app.app.state, "model_window", raising=False)
+
+    body = client.get("/ready").json()
+
+    assert body["max_seq_length"] is None
+    assert body["max_position_embeddings"] is None
+    assert body["problems"] == []

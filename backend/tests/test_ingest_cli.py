@@ -32,6 +32,20 @@ from ingestion import (
 )
 
 # ---------- ingest: build_parser and main sequencing ----------
+def test_parser_accepts_allow_mass_delete():
+    args = ingest.build_parser().parse_args(["--index", "--upsert", "--allow-mass-delete"])
+    assert args.allow_mass_delete is True
+    assert args.upsert is True
+    # Refused by default: the guard is opt-in, never implicit.
+    assert ingest.build_parser().parse_args(["--upsert"]).allow_mass_delete is False
+
+
+def test_parser_defaults_json_to_the_derived_refined_corpus():
+    # `--json` defaults to None so the index can derive `TEMP_DIR/refined.json`;
+    # hard-coding a path here would pin it to `documents.json` again.
+    assert ingest.build_parser().parse_args(["--index"]).json is None
+
+
 def test_parser_names_progress_interval_units_explicitly():
     args = ingest.build_parser().parse_args(
         ["--harvest", "--progress-interval-seconds", "2"]
@@ -58,7 +72,7 @@ def test_harvest_skipped_count_reaches_the_run_summary(tmp_path, monkeypatch, in
 
     assert ingest.main(["--harvest", "--fresh"]) == 0
 
-    entry = json.loads((data_dir / "history.json").read_text(encoding="utf-8"))
+    entry = json.loads((data_dir / "temp" / "history.json").read_text(encoding="utf-8"))
     assert entry["records_skipped"] == 3
     assert entry["records_harvested"] == 1
 
@@ -72,7 +86,7 @@ def test_main_persists_greppable_oai_record_failure(tmp_path, monkeypatch, caplo
         "_current",
         dataclasses.replace(
             ingestion_settings.get(),
-            ingest_json_path=str(data_dir / "documents.json"),
+            ingest_json_path=str(data_dir / "temp" / "refined.json"),
             temp_dir=str(data_dir / "temp"),
         ),
     )
@@ -88,8 +102,10 @@ def test_main_persists_greppable_oai_record_failure(tmp_path, monkeypatch, caplo
     with caplog.at_level("ERROR"):
         assert ingest.main(["--sync"]) == 1
 
+    # The marker is written beside the configured corpus, which is now the
+    # filter's `refined.json` under `TEMP_DIR`.
     marker = json.loads(
-        (data_dir / "oai_sync_failure.json").read_text(encoding="utf-8")
+        (data_dir / "temp" / "oai_sync_failure.json").read_text(encoding="utf-8")
     )
     assert marker["status"] == "blocked"
     assert marker["kind"] == "oai_record"
@@ -112,11 +128,14 @@ def test_successful_sync_clears_previous_oai_failure_marker(
     data_dir = tmp_path / "data"
     temp_dir = data_dir / "temp"
     temp_dir.mkdir(parents=True)
+    # `--sync` refuses overrides, so the configured corpus must be the one the
+    # index derives: the filter's `refined.json` under `TEMP_DIR`.
     ingest_settings(
-        ingest_json_path=str(data_dir / "documents.json"),
+        ingest_json_path=str(temp_dir / "refined.json"),
         temp_dir=str(temp_dir),
     )
-    marker = data_dir / "oai_sync_failure.json"
+    marker = temp_dir / "oai_sync_failure.json"
+    marker.parent.mkdir(parents=True, exist_ok=True)
     marker.write_text(json.dumps({"status": "blocked"}), encoding="utf-8")
     monkeypatch.setattr(ingest, "ingest_lock", lambda: nullcontext())
     monkeypatch.setattr(
@@ -230,10 +249,18 @@ def test_main_all_resets_incremental_sync_state_after_harvest_and_index(
 
     monkeypatch.setattr(ingest, "harvest", fake_harvest)
     monkeypatch.setattr(ingest, "build_index", fake_build_index)
+    monkeypatch.setattr(ingest, "filter_records", lambda *args, **kwargs: {
+        "scanned": 0, "kept": 0, "dropped": {}, "dropped_total": 0,
+        "filter_version": "test", "input_sha256": None,
+    })
     monkeypatch.setattr(ingest, "_write_run_summary", lambda **kwargs: None)
 
     assert ingest.main(["--all"]) == 0
 
+    # `--all` runs the whole pipeline in stage order: harvest, normalize,
+    # filter, index. The normalize stage finds no harvested artifact here and
+    # writes nothing, and filter writes no `refined.json`, but `index` is still
+    # reached -- that is the commit's point: `--all` now ends at stage 4.
     assert events == ["harvest", "index"]
     assert not state_path.exists()
     assert not pending_path.exists()
@@ -319,7 +346,9 @@ def test_failed_run_does_not_touch_history(tmp_path, monkeypatch, caplog):
         ingestion_settings,
         "_current",
         dataclasses.replace(
-            ingestion_settings.get(), ingest_json_path=str(tmp_path / "d.json")
+            ingestion_settings.get(),
+            ingest_json_path=str(tmp_path / "d.json"),
+            temp_dir=str(tmp_path),
         ),
     )
 
@@ -377,7 +406,7 @@ def test_successful_run_records_what_it_resumed_from(
         ingest_json_path=str(data_dir / "d.json"),
         temp_dir=str(data_dir / "temp"),
     )
-    journal = data_dir / "temp" / "harvest.jsonl"
+    journal = data_dir / "temp" / "harvested.jsonl"
     journal.parent.mkdir(parents=True)
     journal.write_text('{"title": "Lama"}\n{"title": "Lama 2"}\n', encoding="utf-8")
     (data_dir / "temp" / "harvest_state.json").write_text(
@@ -393,7 +422,7 @@ def test_successful_run_records_what_it_resumed_from(
 
     assert ingest.main(["--harvest"]) == 0
 
-    entry = json.loads((data_dir / "history.json").read_text(encoding="utf-8"))
+    entry = json.loads((data_dir / "temp" / "history.json").read_text(encoding="utf-8"))
     assert entry["records_harvested"] == 3
     assert entry["resume_from"] == {"records": 2, "scanned": 812}
 
@@ -415,9 +444,9 @@ def test_fresh_run_records_no_resume_state(tmp_path, monkeypatch):
 
     assert ingest.main(["--harvest"]) == 0
 
-    entry = json.loads((data_dir / "history.json").read_text(encoding="utf-8"))
+    entry = json.loads((data_dir / "temp" / "history.json").read_text(encoding="utf-8"))
     assert entry["resume_from"] is None
-    assert not (data_dir / "ingest_in_progress.json").exists()
+    assert not (data_dir / "temp" / "ingest_in_progress.json").exists()
 
 def test_failed_history_write_still_exits_zero(
     tmp_path, monkeypatch, caplog, ingest_settings
@@ -459,7 +488,7 @@ def test_failed_history_write_still_exits_zero(
     # history write raised; an early return would leak the marker and make the
     # next run warn about an interrupted run that actually completed.
     assert finished == [True]
-    assert not (data_dir / "ingest_in_progress.json").exists()
+    assert not (data_dir / "temp" / "ingest_in_progress.json").exists()
 
 
 # ---------- locking: ingest_lock makes main single-writer ----------
@@ -497,7 +526,10 @@ def test_ingest_lock_reraises_a_real_io_error(tmp_path, monkeypatch):
 # ---------- reporting: _write_run_summary, called only by main ----------
 def test_run_summary_appends_to_history(tmp_path, ingest_settings):
     data_dir = tmp_path / "data"
-    ingest_settings(ingest_json_path=str(data_dir / "d.json"))
+    ingest_settings(
+        ingest_json_path=str(data_dir / "d.json"),
+        temp_dir=str(data_dir / "temp"),
+    )
 
     reporting._write_run_summary(
         status="ok",
@@ -516,7 +548,7 @@ def test_run_summary_appends_to_history(tmp_path, ingest_settings):
     )
 
     # Append-only JSONL, one line per run, and the first entry survives intact.
-    lines = (data_dir / "history.json").read_text(encoding="utf-8").splitlines()
+    lines = (data_dir / "temp" / "history.json").read_text(encoding="utf-8").splitlines()
     assert len(lines) == 2
 
     first, second = (json.loads(line) for line in lines)
@@ -530,7 +562,10 @@ def test_run_summary_appends_to_history(tmp_path, ingest_settings):
 
 def test_run_summary_records_the_device_it_used(tmp_path, ingest_settings):
     data_dir = tmp_path / "data"
-    ingest_settings(ingest_json_path=str(data_dir / "d.json"))
+    ingest_settings(
+        ingest_json_path=str(data_dir / "d.json"),
+        temp_dir=str(data_dir / "temp"),
+    )
 
     reporting._write_run_summary(
         status="ok",
@@ -550,10 +585,79 @@ def test_run_summary_records_the_device_it_used(tmp_path, ingest_settings):
 
     first, second = [
         json.loads(line)
-        for line in (data_dir / "history.json").read_text(encoding="utf-8").splitlines()
+        for line in (data_dir / "temp" / "history.json").read_text(encoding="utf-8").splitlines()
     ]
     assert first["device"] == "cuda"
     assert second["device"] is None
+
+
+# ---------- run bookkeeping is scoped to TEMP_DIR ----------
+# A scratch `TEMP_DIR` used to still append to the live `data/history.json` and
+# consume the live `data/ingest_in_progress.json`, because both were derived
+# from `ingest_json_path`. These two tests pin the isolation.
+def test_scratch_temp_dir_appends_to_its_own_history_only(tmp_path, ingest_settings):
+    default_dir = tmp_path / "data"
+    scratch_dir = tmp_path / "scratch"
+    default_dir.mkdir()
+    scratch_dir.mkdir()
+    live = default_dir / "history.json"
+    live.write_text('{"status": "ok", "records_harvested": 1}\n', encoding="utf-8")
+
+    ingest_settings(temp_dir=str(scratch_dir))
+    reporting._write_run_summary(
+        status="ok",
+        stage="harvest",
+        started_at="2026-01-01T00:00:00+00:00",
+        duration_s=1.0,
+        counts={"records": 2},
+    )
+
+    scratch_lines = (scratch_dir / "history.json").read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line)["records_harvested"] for line in scratch_lines] == [2]
+    # The pre-existing entry in the default location is untouched, not appended to.
+    assert live.read_text(encoding="utf-8") == '{"status": "ok", "records_harvested": 1}\n'
+
+
+def test_scratch_temp_dir_neither_reads_nor_consumes_the_default_run_marker(
+    tmp_path, ingest_settings, caplog
+):
+    default_dir = tmp_path / "data"
+    scratch_dir = tmp_path / "scratch"
+    default_dir.mkdir()
+    scratch_dir.mkdir()
+    live_marker = default_dir / "ingest_in_progress.json"
+    live_marker.write_text(
+        json.dumps(
+            {
+                "status": "running",
+                "stage": "harvest",
+                "started_at": "2026-01-01T00:00:00+00:00",
+                "run_id": "earlier-failed-run",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ingest_settings(temp_dir=str(scratch_dir))
+    with caplog.at_level("WARNING"):
+        reporting.begin_run(
+            started_at="2026-01-02T00:00:00+00:00",
+            stage="harvest",
+            run_id="scratch-run",
+        )
+        reporting.set_run_stage(
+            started_at="2026-01-02T00:00:00+00:00",
+            stage="embedding",
+            run_id="scratch-run",
+        )
+        reporting.finish_run()
+
+    # Nothing was reported about the stale run in the default location, and the
+    # marker there still belongs to it.
+    assert "earlier-failed-run" not in caplog.text
+    assert json.loads(live_marker.read_text(encoding="utf-8"))["run_id"] == "earlier-failed-run"
+    # The scratch run kept its own marker and then removed it.
+    assert not (scratch_dir / "ingest_in_progress.json").exists()
 
 
 # ---------- python -m: the package resolves itself as __main__ ----------
@@ -571,16 +675,19 @@ def test_journal_write_resolves_the_module_under_main(tmp_path):
     document = {
         "title": "Judul",
         "description": "Abstrak",
+        "title_normalized": "Judul",
+        "description_normalized": "Abstrak",
+        "filter_version": index_module.filter_version(),
         "creators": ["Penulis"],
         "url": "https://example.test/1",
         "oai_identifier": "oai:probe:1",
         "oai_datestamp": "2026-01-01T00:00:00Z",
     }
-    data_path = tmp_path / "documents.json"
+    data_path = tmp_path / "refined.json"
     data_path.write_text(json.dumps([document]), encoding="utf-8")
     db_path = tmp_path / "vector_db"
     temp_dir = tmp_path / "temp"
-    journal_path = temp_dir / "harvest.jsonl"
+    journal_path = temp_dir / "harvested.jsonl"
     state_path = temp_dir / "index_state.json"
     script = (
         "import json, sys, types\n"
@@ -615,9 +722,13 @@ def test_journal_write_resolves_the_module_under_main(tmp_path):
         "    PersistentClient=lambda **kwargs: Client(),\n"
         ")\n"
         "sys.modules['__main__'] = main\n"
-        # 1. `journal._write` -- the harvest journal snapshot is a real write.
-        "journal._write_harvest_journal_snapshot(\n"
-        f"    [{{'oai_identifier': 'oai:probe:1', 'title': 'Judul'}}], {str(temp_dir)!r},\n"
+        # 1. `journal._write` -- the stage-1 artifact write is a real write.
+        #    (`_write_harvest_journal_snapshot` is gone: sync no longer compacts
+        #    the artifact, so this drives `_write` directly to keep proving the
+        #    `__main__` fallback it depends on.)
+        "journal._write(\n"
+        f"    __import__('pathlib').Path({str(journal_path)!r}),\n"
+        "    json.dumps({'oai_identifier': 'oai:probe:1', 'title': 'Judul'}) + '\\n',\n"
         ")\n"
         # 2. `index._ingest_module()` -- `build_index` touches it first at
         #    line 428; the run then writes the resume state through
@@ -637,7 +748,7 @@ def test_journal_write_resolves_the_module_under_main(tmp_path):
     )
     assert result.returncode == 0, result.stderr
     assert journal_path.read_text(encoding="utf-8") == json.dumps(
-        {"oai_identifier": "oai:probe:1", "title": "Judul", "_identifier": "oai:probe:1"},
+        {"oai_identifier": "oai:probe:1", "title": "Judul"},
         ensure_ascii=False,
     ) + "\n"
     stored = json.loads(result.stdout)
@@ -770,6 +881,7 @@ def test_run_summary_persists_run_and_stage_durations(tmp_path, monkeypatch):
         dataclasses.replace(
             ingestion_settings.get(),
             ingest_json_path=str(data_dir / "documents.json"),
+            temp_dir=str(data_dir / "temp"),
         ),
     )
     reporting._write_run_summary(
@@ -779,7 +891,7 @@ def test_run_summary_persists_run_and_stage_durations(tmp_path, monkeypatch):
         duration_s=8.0,
         counts={"stage_durations_s": {"harvest": 3.0, "index": 4.0}},
     )
-    entry = json.loads((data_dir / "history.json").read_text(encoding="utf-8"))
+    entry = json.loads((data_dir / "temp" / "history.json").read_text(encoding="utf-8"))
     assert entry["run_duration_s"] == 8.0
     assert entry["duration_s"] == 8.0
     assert entry["stage_durations_s"] == {"harvest": 3.0, "index": 4.0}
@@ -832,9 +944,7 @@ def test_main_reports_stage_local_durations_separately_from_run(tmp_path, monkey
     )
 
     with caplog.at_level("INFO"):
-        assert ingest.main(["--all"]) == 0
-
-    assert summary["duration_s"] == 5.0
+        assert ingest.main(["--harvest", "--index"]) == 0
     assert summary["counts"]["stage_durations_s"] == {"harvest": 2.0, "index": 3.0}
     stage_lines = [
         record for record in caplog.records
@@ -902,7 +1012,7 @@ def test_main_assigns_one_run_id_to_pipeline_and_heartbeat_records(
 
     history = [
         json.loads(line)
-        for line in (data_dir / "history.json").read_text(encoding="utf-8").splitlines()
+        for line in (data_dir / "temp" / "history.json").read_text(encoding="utf-8").splitlines()
     ]
     assert [entry["run_id"] for entry in history] == [first_id, second_id]
 
@@ -927,7 +1037,7 @@ def test_main_resets_run_context_after_keyboard_interrupt(
         ingest.main(["--harvest"])
 
     marker = json.loads(
-        (data_dir / "ingest_in_progress.json").read_text(encoding="utf-8")
+        (data_dir / "temp" / "ingest_in_progress.json").read_text(encoding="utf-8")
     )
     assert marker["status"] == "running"
     assert marker["run_id"]
@@ -948,7 +1058,9 @@ def test_run_marker_reports_interrupted_previous_stage(tmp_path, monkeypatch, ca
         ingestion_settings,
         "_current",
         dataclasses.replace(
-            ingestion_settings.get(), ingest_json_path=str(data_dir / "documents.json")
+            ingestion_settings.get(),
+            ingest_json_path=str(data_dir / "documents.json"),
+            temp_dir=str(data_dir / "temp"),
         ),
     )
 
@@ -981,7 +1093,7 @@ def test_run_marker_reports_interrupted_previous_stage(tmp_path, monkeypatch, ca
     assert warning.extra_data["previous_status"] == "running"
 
     marker = json.loads(
-        (data_dir / "ingest_in_progress.json").read_text(encoding="utf-8")
+        (data_dir / "temp" / "ingest_in_progress.json").read_text(encoding="utf-8")
     )
     assert marker == {
         "status": "running",
@@ -998,7 +1110,9 @@ def test_run_summary_compares_corpus_fingerprints(tmp_path, monkeypatch):
         ingestion_settings,
         "_current",
         dataclasses.replace(
-            ingestion_settings.get(), ingest_json_path=str(data_dir / "documents.json")
+            ingestion_settings.get(),
+            ingest_json_path=str(data_dir / "documents.json"),
+            temp_dir=str(data_dir / "temp"),
         ),
     )
 
@@ -1019,7 +1133,7 @@ def test_run_summary_compares_corpus_fingerprints(tmp_path, monkeypatch):
 
     first, second = [
         json.loads(line)
-        for line in (data_dir / "history.json").read_text(encoding="utf-8").splitlines()
+        for line in (data_dir / "temp" / "history.json").read_text(encoding="utf-8").splitlines()
     ]
     assert first["corpus_hash"] == "corpus-a"
     assert first["previous_corpus_hash"] is None

@@ -1,7 +1,8 @@
 """Single ingestion path for the Undip semantic search index.
 
-Harvests OAI-PMH records from the Undip eprints repository, writes a clean
-JSON file, and builds the Chroma collection the API serves.
+Harvests OAI-PMH records from the Undip eprints repository into the stage-1
+artifact (`TEMP_DIR/harvested.jsonl`, raw Dublin Core) and builds the Chroma
+collection the API serves.
 
 Run from `backend/` so the relative paths and the package imports resolve:
 
@@ -24,9 +25,11 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 from functools import wraps
+import json
 import logging
 import sys
 import time
+from pathlib import Path
 from typing import Sequence
 
 # `chromadb` and `resolve_device` are re-exported for the tests, which patch
@@ -40,6 +43,8 @@ from .harvest import OAIRecordError, _resume_snapshot, harvest
 from .index import build_index, delete_index_records, query_demo, upsert_index
 from .journal import _atomic_write
 from .locking import IngestLocked, ingest_lock
+from .paths import pipeline_paths
+from .pipeline import filter_records, filter_status, normalize
 from .reporting import (
     _utc_now, _format_duration, _write_run_summary,
     begin_run, set_run_stage, preserve_failed_run_marker, finish_run,
@@ -53,6 +58,15 @@ from .sync_state import (
 log = logging.getLogger("aisen.ingest")
 
 
+def _sync_json_path(json_path: str | None) -> Path:
+    """The corpus `--sync` will read: its `--json`, or the configured corpus."""
+    return Path(json_path) if json_path is not None else Path(settings.get().ingest_json_path)
+
+
+def _sync_db_path(db_path: str | None) -> Path:
+    return Path(db_path) if db_path is not None else Path(settings.get().db_path)
+
+
 # ---- CLI -------------------------------------------------------------------
 def build_parser() -> argparse.ArgumentParser:
     s = settings.get()
@@ -62,7 +76,17 @@ def build_parser() -> argparse.ArgumentParser:
             "or run a sample query. Run from backend/."
         )
     )
-    parser.add_argument("--harvest", action="store_true", help="harvest OAI-PMH into JSON")
+    parser.add_argument("--harvest", action="store_true", help="harvest OAI-PMH into TEMP_DIR/harvested.jsonl")
+    parser.add_argument(
+        "--normalize",
+        action="store_true",
+        help="normalize TEMP_DIR/harvested.jsonl into TEMP_DIR/normalized.jsonl",
+    )
+    parser.add_argument(
+        "--filter",
+        action="store_true",
+        help="apply the filter ladder to TEMP_DIR/normalized.jsonl",
+    )
     parser.add_argument("--index", action="store_true", help="build or resume the Chroma index")
     parser.add_argument(
         "--upsert",
@@ -72,15 +96,35 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--sync",
         action="store_true",
-        help="harvest OAI changes, update Chroma, then advance the sync checkpoint",
+        help="append OAI changes to TEMP_DIR/harvested.jsonl and advance the sync watermark",
     )
-    parser.add_argument("--all", action="store_true", help="harvest, then index")
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help=(
+            "run the whole pipeline: harvest, then normalize, filter and index"
+        ),
+    )
     parser.add_argument("--query", metavar="TEXT", help="run a query against the index")
+    parser.add_argument(
+        "--status",
+        action="store_true",
+        help="print per-stage counts and hashes of the pipeline artifacts",
+    )
     parser.add_argument(
         "--target",
         type=int,
         default=s.ingest_target,
         help="number of valid records to collect",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help=(
+            "cap records processed by --normalize (smoke runs); a limited run "
+            "writes no normalize manifest"
+        ),
     )
     parser.add_argument(
         "--progress-interval-seconds",
@@ -99,8 +143,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--json",
-        default=s.ingest_json_path,
-        help="path of the harvested JSON file",
+        default=None,
+        help=(
+            "path of the refined corpus (default: the filter's refined.json in "
+            "TEMP_DIR)"
+        ),
     )
     parser.add_argument(
         "--db", default=s.db_path, help="path of the Chroma directory"
@@ -117,6 +164,23 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "throw away the resume state in TEMP_DIR and start over "
             "(without it, --harvest resumes and tops up to --target)"
+        ),
+    )
+    parser.add_argument(
+        "--full",
+        action="store_true",
+        help=(
+            "with --sync: refetch the whole repository, replace "
+            "harvested.jsonl, and renumber receipt_index from 0"
+        ),
+    )
+    parser.add_argument(
+        "--allow-mass-delete",
+        action="store_true",
+        help=(
+            "with --upsert: permit deleting more than 10%% of the collection. "
+            "Without it, an upsert whose deletion set is larger is refused and "
+            "the collection is left untouched"
         ),
     )
     return parser
@@ -142,14 +206,30 @@ def main(argv: Sequence[str] | None = None, *, _run_id: str) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if not (args.harvest or args.index or args.upsert or args.sync or args.all or args.query):
-        parser.error("choose one of --harvest, --index, --upsert, --sync, --all, --query")
+    if not (args.harvest or args.normalize or args.filter or args.index or args.upsert or args.sync or args.all or args.query or args.status):
+        parser.error("choose one of --harvest, --normalize, --filter, --index, --upsert, --sync, --all, --query, --status")
 
-    if args.sync and (args.harvest or args.index or args.upsert or args.all or args.query):
+    if args.status and (args.harvest or args.normalize or args.filter or args.index or args.upsert or args.sync or args.all or args.query):
+        parser.error("--status cannot be combined with other operation flags")
+
+    if args.sync and (args.harvest or args.normalize or args.filter or args.index or args.upsert or args.all or args.query):
         parser.error("--sync cannot be combined with other operation flags")
+
+    if args.full and not args.sync:
+        parser.error("--full requires --sync")
+
+    if args.limit is not None and not (args.normalize or args.all):
+        parser.error("--limit requires --normalize or --all")
 
     started_at = _utc_now()
     started = time.monotonic()
+
+    if args.status:
+        # Read-only: no lock, no run marker, no history entry. It reports what
+        # the artifacts on disk say, not what a run did.
+        print(json.dumps(filter_status(), ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+
     stage_started = started
     stage_durations: dict[str, float] = {}
     counts: dict[str, object] = {}
@@ -157,9 +237,17 @@ def main(argv: Sequence[str] | None = None, *, _run_id: str) -> int:
         "harvest"
         if (args.all or args.harvest)
         else (
-            "index"
-            if args.index
-            else ("upsert" if args.upsert else ("sync" if args.sync else "query"))
+            "normalize"
+            if args.normalize
+            else (
+                "filter"
+                if args.filter
+                else (
+                    "index"
+                    if args.index
+                    else ("upsert" if args.upsert else ("sync" if args.sync else "query"))
+                )
+            )
         )
     )
     # What this run inherited, so a history entry for a 500-record run that
@@ -186,7 +274,7 @@ def main(argv: Sequence[str] | None = None, *, _run_id: str) -> int:
 
     try:
         if args.sync:
-            _validate_sync_paths(args.json, args.db)
+            _validate_sync_paths(_sync_json_path(args.json), _sync_db_path(args.db))
 
         with tracked_ingest_lock():
             if args.all or args.harvest:
@@ -205,7 +293,6 @@ def main(argv: Sequence[str] | None = None, *, _run_id: str) -> int:
                     harvest(
                         target=args.target,
                         endpoint=args.endpoint,
-                        output=args.json,
                         progress_interval_seconds=args.progress_interval_seconds,
                         fresh=args.fresh,
                         stats=harvest_stats,
@@ -235,7 +322,93 @@ def main(argv: Sequence[str] | None = None, *, _run_id: str) -> int:
                         "duration_s": duration,
                     }},
                 )
-            if args.all or args.index:
+            if args.all or args.normalize:
+                # `--all` runs the whole pipeline; stage 2 precedes stage 3.
+                stage = "normalize"
+                set_run_stage(started_at=started_at, stage=stage, run_id=run_id)
+                stage_started = time.monotonic()
+                log.info(
+                    "stage start",
+                    extra={"event": "stage_started", "extra_data": {
+                        "stage": "normalize", "limit": args.limit,
+                    }},
+                )
+                paths = pipeline_paths()
+                normalize_stats = normalize(
+                    paths.harvested,
+                    out_paths=paths,
+                    limit=args.limit,
+                )
+                counts["normalized_records"] = int(normalize_stats["records"])
+                counts["normalize_keyword_affected"] = int(
+                    normalize_stats["keyword_affected"]
+                )
+                counts["normalize_placeholder_abstracts"] = int(
+                    normalize_stats["placeholder_abstracts"]
+                )
+                counts["normalize_word_delta_total"] = int(
+                    normalize_stats["word_delta_total"]
+                )
+                counts["filter_version"] = normalize_stats["filter_version"]
+                counts["normalize_manifest_written"] = bool(
+                    normalize_stats["manifest_written"]
+                )
+                duration = finish_stage("normalize")
+                log.info(
+                    "stage complete",
+                    extra={"event": "stage_completed", "extra_data": {
+                        "stage": "normalize",
+                        "records": counts["normalized_records"],
+                        "keyword_rule_enabled": normalize_stats["keyword_rule_enabled"],
+                        "keyword_affected": counts["normalize_keyword_affected"],
+                        "placeholder_abstracts": counts["normalize_placeholder_abstracts"],
+                        "nonconvergent": normalize_stats["nonconvergent"],
+                        "word_delta_total": counts["normalize_word_delta_total"],
+                        "filter_version": counts["filter_version"],
+                        "manifest_written": counts["normalize_manifest_written"],
+                        "status": "ok",
+                        "duration_s": duration,
+                    }},
+                )
+            if args.all or args.filter:
+                # Stage 3. `--all` runs it after normalize; it needs the manifest
+                # stage 2 just wrote. A `--limit` run deletes that manifest, so
+                # the filter stage finds none and refuses rather than trusting a
+                # stale corpus count.
+                stage = "filter"
+                set_run_stage(started_at=started_at, stage=stage, run_id=run_id)
+                stage_started = time.monotonic()
+                log.info(
+                    "stage start",
+                    extra={"event": "stage_started", "extra_data": {
+                        "stage": "filter",
+                    }},
+                )
+                filter_stats = filter_records(
+                    pipeline_paths().normalized, out_paths=pipeline_paths()
+                )
+                counts["filtered_scanned"] = int(filter_stats["scanned"])
+                counts["filtered_kept"] = int(filter_stats["kept"])
+                counts["filtered_dropped"] = filter_stats["dropped"]
+                counts["filtered_dropped_total"] = int(filter_stats["dropped_total"])
+                counts["filter_version"] = filter_stats["filter_version"]
+                duration = finish_stage("filter")
+                log.info(
+                    "stage complete",
+                    extra={"event": "stage_completed", "extra_data": {
+                        "stage": "filter",
+                        "scanned": counts["filtered_scanned"],
+                        "kept": counts["filtered_kept"],
+                        "dropped": counts["filtered_dropped"],
+                        "dropped_total": counts["filtered_dropped_total"],
+                        "filter_version": counts["filter_version"],
+                        "status": "ok",
+                        "duration_s": duration,
+                    }},
+                )
+            if args.index or args.all:
+                # Stage 4. `--all` reaches it after the filter wrote the
+                # `refined.json` this stage reads.
                 stage = "index"
                 set_run_stage(started_at=started_at, stage=stage, run_id=run_id)
                 stage_started = time.monotonic()
@@ -279,6 +452,7 @@ def main(argv: Sequence[str] | None = None, *, _run_id: str) -> int:
                     db_path=args.db,
                     embed_chunk_size=args.embed_chunk_size,
                     stats=upsert_stats,
+                    allow_mass_delete=args.allow_mass_delete,
                 )
                 counts["documents"] = int(upsert_stats.get("documents") or 0)
                 counts["documents_unchanged"] = int(upsert_stats.get("unchanged") or 0)
@@ -314,8 +488,8 @@ def main(argv: Sequence[str] | None = None, *, _run_id: str) -> int:
                 harvest_stats: dict[str, object] = {}
                 sync_result = incremental_harvest(
                     endpoint=args.endpoint,
-                    output=args.json,
                     stats=harvest_stats,
+                    full=args.full,
                 )
 
                 upsert_stats: dict[str, object] = {}
@@ -405,7 +579,7 @@ def main(argv: Sequence[str] | None = None, *, _run_id: str) -> int:
                     }},
                 )
             if args.all:
-                # A full harvest and index supersede any interrupted incremental
+                # A fresh pipeline run supersedes any interrupted incremental
                 # change set. The next --sync starts a fresh, safe overlap scan.
                 reset_incremental_sync_state()
 

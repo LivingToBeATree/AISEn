@@ -26,6 +26,7 @@ import hashlib
 import json
 import logging
 import os
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -33,16 +34,26 @@ from typing import Sequence
 
 import numpy as np
 
+from common.model_window import model_windows
 from service.ranking import rank_results
 from . import settings
 from .harvest import UNKNOWN_DATE, _as_list, _first
 from .journal import _write
-from .paths import index_state_path
+from .paths import index_state_path, pipeline_paths
+from .pipeline import filter_version
 from .reporting import ProgressReporter, _format_duration, _utc_now
 
 log = logging.getLogger("aisen.ingest")
 
 INDEX_ID_SCHEME = "oai-sha256-v1"
+
+# `--upsert` refuses to delete more than this share of the collection in one
+# run unless `--allow-mass-delete` is passed.
+MASS_DELETE_LIMIT = 0.10
+
+# Free space a full build needs beyond the backup copy: the in-progress Chroma
+# build, which is roughly the size of the collection being rebuilt.
+BUILD_HEADROOM_FACTOR = 1.0
 
 
 def _ingest_module():
@@ -159,8 +170,36 @@ def _record_id(item: dict) -> str:
 
 
 def _index_payload(item: dict) -> tuple[str, dict]:
-    """Build the exact text and Chroma metadata for one harvested record."""
-    document = f"{item['title']}. {item['description']}"
+    """Build the exact text and Chroma metadata for one refined record.
+
+    The embedded document is built from `title_normalized` and
+    `description_normalized` — what the filter stage converged — joined by the
+    same `". "` separator the original `"{title}. {description}"` form used, so
+    the embedded text is the normalized pair and nothing else. The metadata
+    keeps the **original** `title` and `description`: the UI and the citations
+    show what the source published, never the converged copy.
+
+    Because `content_hash` hashes `document`, it automatically covers the
+    normalized text: a normalization change re-embeds. `record_hash` hashes the
+    document *and* the metadata, so a display-only edit of `title` or
+    `description` changes `record_hash` alone and is a metadata-only upsert.
+
+    Both normalized fields are **required**: `refined.json` is stage 3's output
+    and always carries them. A missing one means the file is malformed, so this
+    raises `ValueError` naming the record, rather than falling back to the
+    original text — a silent fallback would embed exactly the text this stage
+    exists to replace.
+    """
+    try:
+        title = item["title_normalized"]
+        description = item["description_normalized"]
+    except KeyError as error:
+        raise ValueError(
+            f"refined.json record {item.get('oai_identifier') or '<no identifier>'} "
+            f"has no {error.args[0]!r}: it was not written by the filter stage. "
+            "Regenerate it with --filter."
+        ) from None
+    document = f"{title}. {description}"
     metadata = {
         "title": item["title"],
         "creators": ", ".join(_as_list(item.get("creators"))),
@@ -169,6 +208,13 @@ def _index_payload(item: dict) -> tuple[str, dict]:
         "date": _first(item.get("date"), UNKNOWN_DATE),
         "oai_identifier": str(item.get("oai_identifier") or ""),
         "oai_datestamp": str(item.get("oai_datestamp") or ""),
+        # Raw Dublin Core from stage 3, joined with the same ", " as `creators`
+        # because Chroma metadata values must be scalars, never lists.
+        "dc_type": ", ".join(_as_list(item.get("dc_type"))),
+        "dc_subject": ", ".join(_as_list(item.get("dc_subject"))),
+        "dc_language": ", ".join(_as_list(item.get("dc_language"))),
+        "dc_publisher": ", ".join(_as_list(item.get("dc_publisher"))),
+        "sets": ", ".join(_as_list(item.get("sets"))),
     }
     metadata["content_hash"] = hashlib.sha256(
         document.encode("utf-8")
@@ -307,6 +353,120 @@ def _existing_collection(client):
         return None
 
 
+# ---- backup, verification, and the free-space gate -------------------------
+def _directory_size(path: Path) -> int:
+    """Bytes occupied by every file under `path` (0 when it does not exist)."""
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += (Path(root) / name).stat().st_size
+            except OSError:
+                continue
+    return total
+
+
+def _require_free_space(db_path: Path) -> int:
+    """Refuse the build when the disk cannot hold the backup and the rebuild.
+
+    A full build holds, at once: the four pipeline artifacts (`harvested.jsonl`,
+    `normalized.jsonl`, `filtered.jsonl`, `refined.json`), the copy of the
+    existing database, and the in-progress Chroma build. The last two are the
+    ones this checks, since the artifacts are already on disk. The copy is the
+    size of `db_path`; the in-progress build is budgeted at the same size.
+
+    Measured on the shipped corpus: `data/vector_db` is 1.2 GB and
+    `harvested.jsonl` 105 MB; the four artifacts together are roughly 800 MB,
+    so a full rebuild needs on the order of 3 GB free. Returns the free bytes
+    it saw, so the run can log them.
+    """
+    needed = 0
+    if db_path.exists():
+        needed = int(_directory_size(db_path) * (1 + BUILD_HEADROOM_FACTOR))
+    free = shutil.disk_usage(db_path if db_path.exists() else db_path.parent).free
+    if free < needed:
+        raise ValueError(
+            f"not enough free disk space to rebuild {db_path}: "
+            f"{needed} bytes needed (backup copy plus in-progress build), "
+            f"{free} bytes free. Free space, or build into a directory on "
+            "another filesystem with --db, before running --index."
+        )
+    return free
+
+
+def _backup_before_build(db_path: str | Path) -> Path | None:
+    """Copy the database to `data/backups/<utc>/` and verify the copy.
+
+    The vector DB is the one artifact with no rollback: the JSON files
+    regenerate in seconds, the collection takes a full encode. So before a
+    full build touches it, the existing directory is copied and the copy is
+    verified by walking both trees and comparing every file's relative path and
+    size, plus the total byte count. Any mismatch deletes the copy and refuses
+    the build: a backup that cannot be trusted is worse than a clear refusal.
+
+    Returns the backup directory, or `None` when there was nothing to copy (a
+    first build). The swap itself is deliberately not automated -- see the
+    operator procedure in `docs/DATA.md`.
+    """
+    db = Path(db_path)
+    if not db.is_dir() or not any(db.iterdir()):
+        return None
+    free = _require_free_space(db)
+    stamp = _utc_now().replace(":", "").replace("-", "")
+    target = db.parent / "backups" / stamp
+    suffix = 0
+    while target.exists():
+        suffix += 1
+        target = db.parent / "backups" / f"{stamp}-{suffix}"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(db, target)
+    try:
+        _verify_backup(db, target)
+    except ValueError:
+        shutil.rmtree(target, ignore_errors=True)
+        raise
+    log.info(
+        "vector database backed up",
+        extra={"event": "index_backup_completed", "extra_data": {
+            "source": str(db),
+            "backup": str(target),
+            "bytes": _directory_size(target),
+            "free_bytes": free,
+        }},
+    )
+    return target
+
+
+def _verify_backup(source: Path, backup: Path) -> None:
+    """Compare every relative path and size, and the totals. Raise on any gap."""
+
+    def inventory(root: Path) -> dict[str, int]:
+        seen: dict[str, int] = {}
+        for current, _dirs, files in os.walk(root):
+            for name in files:
+                path = Path(current) / name
+                seen[str(path.relative_to(root))] = path.stat().st_size
+        return seen
+
+    original = inventory(source)
+    copied = inventory(backup)
+    missing = sorted(set(original) - set(copied))
+    extra = sorted(set(copied) - set(original))
+    differing = sorted(
+        name for name in set(original) & set(copied)
+        if original[name] != copied[name]
+    )
+    if missing or extra or differing or sum(original.values()) != sum(copied.values()):
+        raise ValueError(
+            f"backup of {source} into {backup} failed verification: "
+            f"{len(missing)} files missing, {len(extra)} unexpected, "
+            f"{len(differing)} with a different size, "
+            f"{sum(original.values())} bytes expected, "
+            f"{sum(copied.values())} copied. The build was refused and the "
+            "partial backup removed."
+        )
+
+
 def _encode_in_chunks(
     model,
     documents: Sequence[str],
@@ -410,8 +570,13 @@ def build_index(
     fresh: bool = False,
     temp_dir: str | Path | None = None,
     stats: dict | None = None,
+    backup: bool = True,
 ) -> int:
-    """(Re)build the Chroma collection from the harvested JSON.
+    """(Re)build the Chroma collection from the filter's `refined.json`.
+
+    The source is stage 3's `refined.json` — the kept records, already carrying
+    `title_normalized` and `description_normalized` — not the pre-filter corpus.
+    `json_path` still overrides it, which is how the tests inject a corpus.
 
     Resumable, in two phases recorded in `data/temp/index_state.json`:
 
@@ -436,9 +601,14 @@ def build_index(
     `model` and `client` are injectable for tests. `stats`, when given, receives
     `device`, the concrete device the model was loaded on, so the run summary
     can record whether an encode took three minutes or forty.
+
+    Before the existing collection is touched, `data/vector_db` is copied to
+    `data/backups/<utc>/` and the copy is verified. `backup=False`
+    skips that, which is what the tests use: they never write a real database.
     """
     s = settings.get()
-    json_path = json_path if json_path is not None else s.ingest_json_path
+    if json_path is None:
+        json_path = pipeline_paths(temp_dir).refined
     db_path = db_path if db_path is not None else s.db_path
     batch_size = batch_size if batch_size is not None else s.insert_batch_size
     source = Path(json_path)
@@ -452,7 +622,11 @@ def build_index(
             "Re-run --harvest to rebuild it."
         ) from None
     if not data:
-        raise ValueError(f"{json_path} is empty: run --harvest first")
+        raise ValueError(
+            f"{json_path} is empty: the filter kept no records, so there is "
+            "nothing to index. Check the ladder counts with --status; re-run "
+            "--filter only if the harvest or normalization is wrong."
+        )
 
     model_name = s.model_name
     state_path = index_state_path(temp_dir)
@@ -533,6 +707,13 @@ def build_index(
             stats["added"] = 0
         return document_count
 
+    # Something is about to be written to the live database. Copy it aside
+    # first, and verify the copy, so a failed build never leaves one copy of
+    # the index. The tests pass `backup=False`: they write no
+    # real database and must not walk into the host's `data/`.
+    if backup:
+        _backup_before_build(db_path)
+
     stored = _resumable_stored_ids(
         client,
         fingerprint=fingerprint,
@@ -592,14 +773,19 @@ def build_index(
         device = _ingest_module().resolve_device(s.embed_device)
         if stats is not None:
             stats["device"] = device
+        model = SentenceTransformer(model_name, device=device)
+        # Both window numbers are only knowable once the model is loaded, which
+        # is why this line sits below construction rather than above it.
+        effective, ceiling = model_windows(model)
         log.info(
             "embedding device",
             extra={"event": "embedding_device_resolved", "extra_data": {
                 "requested": s.embed_device,
                 "device": device,
+                "max_seq_length": effective,
+                "max_position_embeddings": ceiling,
             }},
         )
-        model = SentenceTransformer(model_name, device=device)
 
     # Phase 1: produce the vectors that are still missing.
     #
@@ -643,6 +829,9 @@ def build_index(
         "embedding_model": model_name,
         "id_scheme": INDEX_ID_SCHEME,
         "corpus_hash": fingerprint,
+        # The filter's version, so `--upsert` can refuse a collection built
+        # from a different ladder than the `refined.json` it is given.
+        "filter_version": filter_version(),
     }
     # Which device created this collection. Only known when this run loaded the
     # model, and only recorded on the build that creates the collection:
@@ -703,15 +892,41 @@ def upsert_index(
     client=None,
     embed_chunk_size: int | None = None,
     stats: dict | None = None,
+    allow_mass_delete: bool = False,
 ) -> int:
-    """Update only records whose text or searchable metadata has changed.
+    """Bring an existing collection in line with the filter's `refined.json`.
 
-    This incremental indexing path requires a collection created with the
-    stable-ID scheme; an older positional-ID collection must first go through
-    one full `--index` rebuild.
+    This is not incremental patching: it re-derives the whole corpus decision
+    from `refined.json` and processes three kinds of row, keyed on the two
+    hashes:
+
+    * **new row** (`record_id` absent) → added and embedded;
+    * **changed `content_hash`** → the embedded text changed → re-embedded;
+    * **unchanged `content_hash`, changed `record_hash`** → metadata-only,
+      updated without touching the vector.
+
+    **It also deletes.** A record that becomes deleted or superseded leaves
+    `refined.json`; an add-only loop would leave its vector in the collection
+    forever. The deletion set and its guard are decided before the first write;
+    after the add/change pass, every collection id absent from `refined.json`
+    is deleted in one `collection.delete` per batch, and the post-condition
+    `collection.count() == len(refined.json)` is asserted, not assumed.
+
+    **Mass-deletion guard.** A truncated or mis-generated `refined.json` would
+    otherwise wipe most of the index in one run. A deletion set over
+    `MASS_DELETE_LIMIT` of the collection's size *before* this run's writes is
+    decided before anything is written, so a refused run leaves the collection
+    untouched; pass `allow_mass_delete` (`--allow-mass-delete`) only when the
+    drop is intended.
+
+    This path requires a collection created with the stable-ID scheme, by the
+    same embedding model, with the same `filter_version` that wrote
+    `refined.json`. Store a different one -- or none at all -- and it refuses,
+    naming `--index`.
     """
     s = settings.get()
-    json_path = json_path if json_path is not None else s.ingest_json_path
+    if json_path is None:
+        json_path = pipeline_paths().refined
     db_path = db_path if db_path is not None else s.db_path
     batch_size = batch_size if batch_size is not None else s.insert_batch_size
     data = None
@@ -751,9 +966,28 @@ def upsert_index(
         raise ValueError(
             "Chroma collection is not configured for cosine distance; run --index."
         )
+    # The filter's version, read from the refined corpus itself, so a
+    # `refined.json` produced by another ladder cannot be applied to a
+    # collection built by this one. Checked in the order and style of the
+    # refusals above; a collection written before this key existed refuses too.
+    corpus_filter_version = _refined_filter_version(data)
+    stored_filter_version = collection_metadata.get("filter_version")
+    if stored_filter_version is None:
+        raise ValueError(
+            "Chroma collection does not record a filter_version; run --index "
+            "to rebuild it from refined.json before using --upsert."
+        )
+    if stored_filter_version != corpus_filter_version:
+        raise ValueError(
+            f"Chroma collection was built by filter_version "
+            f"{stored_filter_version!r} but {json_path} was written by "
+            f"{corpus_filter_version!r}; run --index to rebuild it, or "
+            "--filter to regenerate the corpus."
+        )
 
     prepared: list[tuple[str, str, dict]] = []
     seen: set[str] = set()
+    keep_ids: set[str] = set()
     prepare_progress = ProgressReporter(
         "upsert", total=len(data), message="upsert preparation progress"
     )
@@ -772,6 +1006,7 @@ def upsert_index(
                     "refusing to upsert ambiguous OAI records."
                 )
             seen.add(record_id)
+            keep_ids.add(record_id)
             prepared.append((record_id, document, metadata))
             prepare_done = position
             prepare_progress.report(position, extra={"phase": "prepare"})
@@ -782,6 +1017,41 @@ def upsert_index(
     ], stage="upsert")
     if stats is not None:
         stats["corpus_hash"] = corpus_fingerprint
+
+    # Deletion is part of upsert. A record that became deleted or superseded
+    # leaves `refined.json`; without this pass its vector would stay in the
+    # collection forever. The complete stored ID set is read here, before any
+    # add, update, or delete, because the vanished rows are exactly the ones
+    # `refined.json` does not name and the guard must see the collection as the
+    # operator knows it.
+    existing_ids = set(collection.get(include=[])["ids"])
+    to_delete = sorted(existing_ids - keep_ids)
+    deletion_count = len(to_delete)
+
+    # Decided before a single write is issued: a truncated `refined.json` can
+    # otherwise empty most of the index in one run, and a refused run must
+    # leave the collection exactly as it was. The denominator is the size
+    # before this run's writes, not after: the guard asks "what fraction of the
+    # collection am I about to remove", which is a question about the
+    # collection the operator has, not the one this run is building.
+    if deletion_count and not allow_mass_delete:
+        limit = MASS_DELETE_LIMIT * len(existing_ids)
+        if deletion_count > limit:
+            message = (
+                f"--upsert would delete {deletion_count} of "
+                f"{len(existing_ids)} records (over "
+                f"{MASS_DELETE_LIMIT:.0%}); refusing. Re-run with "
+                "--allow-mass-delete if the drop is intended."
+            )
+            log.error(
+                "upsert refused: mass deletion",
+                extra={"event": "index_mass_delete_refused", "extra_data": {
+                    "deletion_count": deletion_count,
+                    "collection_count": len(existing_ids),
+                    "limit": MASS_DELETE_LIMIT,
+                }},
+            )
+            raise ValueError(message)
 
     changed: list[tuple[str, str, dict]] = []
     metadata_only: list[tuple[str, dict]] = []
@@ -853,14 +1123,17 @@ def upsert_index(
             device = _ingest_module().resolve_device(s.embed_device)
             if stats is not None:
                 stats["device"] = device
+            model = SentenceTransformer(model_name, device=device)
+            effective, ceiling = model_windows(model)
             log.info(
                 "embedding device",
                 extra={"event": "embedding_device_resolved", "extra_data": {
                     "requested": s.embed_device,
                     "device": device,
+                    "max_seq_length": effective,
+                    "max_position_embeddings": ceiling,
                 }},
             )
-            model = SentenceTransformer(model_name, device=device)
 
         vectors = _encode_in_chunks(
             model,
@@ -889,6 +1162,32 @@ def upsert_index(
                     upsert_done, extra={"phase": "vector_upsert"}
                 )
 
+    delete_progress = ProgressReporter(
+        "upsert", total=deletion_count, message="upsert deletion progress"
+    )
+    delete_done = 0
+
+    def delete_snapshot() -> tuple[int, dict[str, object]]:
+        return delete_done, {"phase": "delete"}
+
+    with delete_progress.heartbeat(delete_snapshot):
+        for start in range(0, len(to_delete), batch_size):
+            window = to_delete[start : start + batch_size]
+            collection.delete(ids=window)
+            delete_done = start + len(window)
+            delete_progress.report(delete_done, extra={"phase": "delete"})
+
+    # Nothing about the row count is assumed: the corpus is `refined.json`, so
+    # the collection must hold exactly one row per record in it.
+    expected_count = len(data)
+    actual_count = collection.count()
+    if actual_count != expected_count:
+        raise ValueError(
+            f"upsert post-condition failed: collection holds {actual_count} "
+            f"records but {json_path} has {expected_count}. The collection is "
+            "now inconsistent with the corpus; run --index to rebuild it."
+        )
+
     # Keep the full-index fast path accurate after an incremental update.
     # This is written only after every metadata/vector operation has succeeded.
     collection.modify(metadata={
@@ -903,6 +1202,7 @@ def upsert_index(
             "metadata_updated": len(metadata_only),
             "unchanged": unchanged,
             "added": added,
+            "deleted": deletion_count,
             "documents": collection.count(),
         })
     log.info(
@@ -913,10 +1213,36 @@ def upsert_index(
             "metadata_updated": len(metadata_only),
             "unchanged": unchanged,
             "added": added,
+            "deleted": deletion_count,
             "documents": collection.count(),
         }},
     )
     return len(changed) + len(metadata_only)
+
+
+def _refined_filter_version(data: Sequence[dict]) -> str:
+    """The `filter_version` `refined.json` was written by, from its first element.
+
+    Every element of one filter run carries the same value, so the first
+    is the corpus's version. An element without one is refused rather than
+    defaulted: a corpus that cannot name its ladder cannot be gated. An empty
+    corpus is a legal ladder outcome (the filter kept nothing), so it is named
+    as that rather than as a missing version.
+    """
+    first = data[0] if data else None
+    version = str((first or {}).get("filter_version") or "")
+    if not version:
+        if not data:
+            raise ValueError(
+                "refined.json is empty: the filter kept no records, so there "
+                "is nothing to upsert. Check the ladder counts with --status; "
+                "re-run --filter only if the harvest or normalization is wrong."
+            )
+        raise ValueError(
+            "refined.json carries no filter_version; regenerate it with "
+            "--filter before using --upsert."
+        )
+    return version
 
 
 def query_demo(
@@ -936,14 +1262,17 @@ def query_demo(
         from sentence_transformers import SentenceTransformer
 
         device = _ingest_module().resolve_device(s.embed_device)
+        model = SentenceTransformer(s.model_name, device=device)
+        effective, ceiling = model_windows(model)
         log.info(
             "embedding device",
             extra={"event": "embedding_device_resolved", "extra_data": {
                 "requested": s.embed_device,
                 "device": device,
+                "max_seq_length": effective,
+                "max_position_embeddings": ceiling,
             }},
         )
-        model = SentenceTransformer(s.model_name, device=device)
 
     if collection is None:
         chromadb = _ingest_module().chromadb
