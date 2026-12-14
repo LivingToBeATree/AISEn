@@ -21,6 +21,7 @@ from urllib.parse import quote, urlparse
 import chromadb
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
@@ -29,6 +30,7 @@ from common.config import SETTINGS
 from common.device import resolve_device
 from common.model_window import model_windows
 from common.bookkeeping import history_path, sync_failure_path
+from service import schemas
 from service.ranking import SearchResult, metadata_text, rank_results
 from service.summaries import (
     GUIDANCE, LLMError, SummaryError, build_prompt, log,
@@ -728,4 +730,325 @@ async def journals(request: Request):
         "data": data,
     }
     return JSONResponse(content=document, media_type=JSONAPI_MEDIA_TYPE)
+
+
+def _custom_openapi() -> dict:
+    if app.openapi_schema:
+        return app.openapi_schema
+    schema = get_openapi(
+        title=app.title,
+        version=app.version,
+        description=app.description,
+        routes=app.routes,
+    )
+    components = schema.setdefault("components", {}).setdefault("schemas", {})
+    for name, model in vars(schemas).items():
+        if not isinstance(model, type) or not hasattr(model, "model_fields"):
+            continue
+        if model.__module__ != schemas.__name__:
+            continue
+        model_schema = model.model_json_schema(
+            ref_template="#/components/schemas/{model}"
+        )
+        for def_name, def_schema in model_schema.pop("$defs", {}).items():
+            components.setdefault(def_name, def_schema)
+        components[name] = model_schema
+
+    journal_get = schema["paths"]["/api/v1/journals"]["get"]
+    bounds = {
+        "q": {"type": "string", "minLength": 1},
+        "threshold": {
+            "type": "number",
+            "minimum": THRESHOLD_MIN,
+            "maximum": THRESHOLD_MAX,
+        },
+        "size": {"type": "integer", "minimum": 1, "maximum": SETTINGS.n_results},
+        "number": {"type": "integer", "minimum": 1},
+    }
+    parameters = []
+    for field_name, field in JournalParams.model_fields.items():
+        param_schema = dict(bounds[field_name])
+        if not field.is_required():
+            param_schema["default"] = field.default
+        parameters.append(
+            {
+                "name": field.alias,
+                "in": "query",
+                "required": field.is_required(),
+                "description": field.description,
+                "schema": param_schema,
+            }
+        )
+    journal_get["parameters"] = parameters
+
+    vendor = "application/vnd.api+json"
+    journals_200_example = {
+        "jsonapi": {"version": "1.1"},
+        "links": {
+            "self": (
+                "http://localhost:8000/api/v1/journals?filter[q]=kecerdasan%20buatan"
+                "&filter[threshold]=0.6&page[size]=10&page[number]=2"
+            ),
+            "first": (
+                "http://localhost:8000/api/v1/journals?filter[q]=kecerdasan%20buatan"
+                "&filter[threshold]=0.6&page[size]=10&page[number]=1"
+            ),
+            "last": (
+                "http://localhost:8000/api/v1/journals?filter[q]=kecerdasan%20buatan"
+                "&filter[threshold]=0.6&page[size]=10&page[number]=3"
+            ),
+            "prev": (
+                "http://localhost:8000/api/v1/journals?filter[q]=kecerdasan%20buatan"
+                "&filter[threshold]=0.6&page[size]=10&page[number]=1"
+            ),
+            "next": (
+                "http://localhost:8000/api/v1/journals?filter[q]=kecerdasan%20buatan"
+                "&filter[threshold]=0.6&page[size]=10&page[number]=3"
+            ),
+        },
+        "meta": {
+            "query": "kecerdasan buatan",
+            "threshold": 0.6,
+            "status": "full",
+            "summary": (
+                "Penelitian ini membahas penerapan kecerdasan buatan pada "
+                "klasifikasi citra medis [1]."
+            ),
+            "summary_error": None,
+            "best_score": None,
+            "guidance": [],
+            "page": {"size": 10, "number": 2, "total": 25},
+        },
+        "data": [
+            {
+                "type": "journals",
+                "id": "12345",
+                "attributes": {
+                    "title": "Penerapan Kecerdasan Buatan pada Klasifikasi Citra Medis",
+                    "authors": "Budi Santoso, Siti Aminah",
+                    "abstract": (
+                        "Penelitian ini menguji penerapan kecerdasan buatan untuk "
+                        "mengklasifikasikan citra medis dan mengukur akurasinya."
+                    ),
+                    "url": "https://eprints2.undip.ac.id/id/eprint/12345/",
+                    "date": "2024-06-15",
+                },
+                "meta": {"rank": 11, "score": 0.7821},
+                "links": {
+                    "self": "http://localhost:8000/api/v1/journals/12345"
+                },
+            }
+        ],
+    }
+    journal_get["responses"]["200"] = {
+        "description": "The filtered journals collection, sliced to the requested page.",
+        "content": {
+            vendor: {
+                "schema": {"$ref": "#/components/schemas/JournalsDocument"},
+                "examples": {
+                    "full_page": {
+                        "summary": "One resource on page 2 with an AI summary.",
+                        "value": journals_200_example,
+                    }
+                },
+            }
+        },
+    }
+    journal_errors = {
+        "406": {
+            "description": "not_acceptable error",
+            "examples": {
+                "not_acceptable": {
+                    "summary": "The Accept header cannot be satisfied.",
+                    "value": {
+                        "jsonapi": {"version": "1.1"},
+                        "errors": [
+                            {
+                                "status": "406",
+                                "code": "not_acceptable",
+                                "title": "Not Acceptable",
+                                "detail": "Header Accept tidak dapat dipenuhi.",
+                                "source": {"header": "header: Accept"},
+                            }
+                        ],
+                    },
+                }
+            },
+        },
+        "415": {
+            "description": "unsupported_media_type error",
+            "examples": {
+                "unsupported_media_type": {
+                    "summary": "The Content-Type header carries an unsupported parameter.",
+                    "value": {
+                        "jsonapi": {"version": "1.1"},
+                        "errors": [
+                            {
+                                "status": "415",
+                                "code": "unsupported_media_type",
+                                "title": "Unsupported Media Type",
+                                "detail": "Parameter Content-Type tidak didukung.",
+                                "source": {"header": "header: Content-Type"},
+                            }
+                        ],
+                    },
+                }
+            },
+        },
+        "422": {
+            "description": "invalid_query_parameter error",
+            "examples": {
+                "invalid_query_parameter": {
+                    "summary": "A query parameter is missing or out of range.",
+                    "value": {
+                        "jsonapi": {"version": "1.1"},
+                        "errors": [
+                            {
+                                "status": "422",
+                                "code": "invalid_query_parameter",
+                                "title": "Unprocessable Entity",
+                                "detail": "Input should be greater than or equal to 1",
+                                "source": {"pointer": "/page/size"},
+                            }
+                        ],
+                    },
+                }
+            },
+        },
+        "500": {
+            "description": "internal_error error",
+            "examples": {
+                "internal_error": {
+                    "summary": "An unexpected error; quote the request id.",
+                    "value": {
+                        "jsonapi": {"version": "1.1"},
+                        "errors": [
+                            {
+                                "status": "500",
+                                "code": "internal_error",
+                                "title": "Internal Server Error",
+                                "detail": "Terjadi kesalahan internal. Coba lagi.",
+                                "source": {"pointer": ""},
+                                "meta": {"request_id": "516e24fb338c"},
+                            }
+                        ],
+                    },
+                },
+                "missing_identity": {
+                    "summary": "A result has no identity to build an id from.",
+                    "value": {
+                        "jsonapi": {"version": "1.1"},
+                        "errors": [
+                            {
+                                "status": "500",
+                                "code": "missing_identity",
+                                "title": "Internal Server Error",
+                                "detail": (
+                                    "Jurnal tanpa identitas tidak dapat ditampilkan."
+                                ),
+                                "source": {"pointer": "/data"},
+                                "meta": {"request_id": "516e24fb338c"},
+                            }
+                        ],
+                    },
+                },
+            },
+        },
+    }
+    for status, block in journal_errors.items():
+        journal_get["responses"][status] = {
+            "description": block["description"],
+            "content": {
+                vendor: {
+                    "schema": {"$ref": "#/components/schemas/JSONAPIErrorResponse"},
+                    "examples": block["examples"],
+                }
+            },
+        }
+
+    ready_get = schema["paths"]["/ready"]["get"]
+    ready_get["responses"]["200"] = {
+        "description": "Service is ready and the collection is usable.",
+        "content": {
+            "application/json": {
+                "schema": {"$ref": "#/components/schemas/ReadyResponse"},
+                "examples": {
+                    "ready": {
+                        "summary": "Collection usable; empty problems list.",
+                        "value": {
+                            "status": "ok",
+                            "documents": 47993,
+                            "metric": "cosine",
+                            "model": (
+                                "sentence-transformers/"
+                                "paraphrase-multilingual-MiniLM-L12-v2"
+                            ),
+                            "max_seq_length": 128,
+                            "max_position_embeddings": 512,
+                            "version": "0.3.0",
+                            "uptime_s": 625.1,
+                            "llm_configured": True,
+                            "last_ingest": None,
+                            "oai_sync_failure": None,
+                            "problems": [],
+                        },
+                    }
+                },
+            }
+        },
+    }
+    ready_get["responses"].setdefault("503", {"description": "Service not ready"})
+    ready_get["responses"]["503"]["content"] = {
+        "application/json": {
+            "schema": {"$ref": "#/components/schemas/ReadyResponse"},
+            "examples": {
+                "not_ready": {
+                    "summary": "Collection empty; problems populated.",
+                    "value": {
+                        "status": "not_ready",
+                        "documents": 0,
+                        "metric": None,
+                        "model": (
+                            "sentence-transformers/"
+                            "paraphrase-multilingual-MiniLM-L12-v2"
+                        ),
+                        "max_seq_length": None,
+                        "max_position_embeddings": None,
+                        "version": "0.3.0",
+                        "uptime_s": 12.4,
+                        "llm_configured": False,
+                        "last_ingest": None,
+                        "oai_sync_failure": None,
+                        "problems": ["collection is empty"],
+                    },
+                }
+            },
+        }
+    }
+
+    health_get = schema["paths"]["/health"]["get"]
+    health_get["responses"]["200"] = {
+        "description": "Service is alive.",
+        "content": {
+            "application/json": {
+                "schema": {"$ref": "#/components/schemas/HealthResponse"},
+                "examples": {
+                    "alive": {
+                        "summary": "Process up and serving HTTP.",
+                        "value": {
+                            "status": "ok",
+                            "version": "0.3.0",
+                            "uptime_s": 625.1,
+                        },
+                    }
+                },
+            }
+        },
+    }
+
+    app.openapi_schema = schema
+    return schema
+
+
+app.openapi = _custom_openapi
 
