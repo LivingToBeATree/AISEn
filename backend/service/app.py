@@ -33,6 +33,7 @@ from common.bookkeeping import history_path, sync_failure_path
 from service import schemas
 from service.ratelimit import SlidingWindowLimiter
 from service.ranking import SearchResult, metadata_text, rank_results
+from service.readiness import check_collection
 from service.summaries import (
     GUIDANCE, LLMError, SummaryError, build_prompt, log,
     sanitize_citations, summarize_with_llm, _no_results_hints, _summarize,
@@ -156,6 +157,41 @@ def _log_configuration() -> None:
     )
 
 
+def _log_collection_health(collection, health) -> None:
+    """Emit one startup warning per problem `check_collection` found."""
+    metadata = collection.metadata or {}
+    for problem in health.problems:
+        if problem == "collection unavailable":
+            continue  # `_open_collection` already failed before reaching here
+        if problem.startswith("collection is empty"):
+            log.warning(
+                "collection is EMPTY, every search will return no_results even "
+                "though the startup checks pass",
+                extra={"event": "service_collection_empty", "extra_data": {
+                    "collection": SETTINGS.collection_name,
+                    "fix": "python -m ingestion.ingest --all (or the tools profile)",
+                }},
+            )
+        elif problem.startswith("collection does not use hnsw:space=cosine"):
+            log.warning(
+                "collection does not use cosine space, similarity scores are meaningless",
+                extra={"event": "service_collection_metric_mismatch", "extra_data": {
+                    "collection": SETTINGS.collection_name,
+                    "hnsw_space": metadata.get("hnsw:space") or "unset",
+                }},
+            )
+        elif problem.startswith("collection was built with model"):
+            log.warning(
+                "collection was built with a different model, re-run "
+                "`python -m ingestion.ingest --index`",
+                extra={"event": "service_collection_model_mismatch", "extra_data": {
+                    "collection": SETTINGS.collection_name,
+                    "built_with": metadata.get("embedding_model"),
+                    "embedding_model": SETTINGS.model_name,
+                }},
+            )
+
+
 def _open_collection(target_app: FastAPI) -> None:
     """Open the Chroma collection and warn about anything that would make scores meaningless."""
     # Log before touching the DB: on a network share (e.g. \\wsl.localhost from
@@ -175,49 +211,16 @@ def _open_collection(target_app: FastAPI) -> None:
         ) from exc
 
     collection = target_app.state.collection
-    total_documents = collection.count()
+    health = check_collection(collection)
     log.info(
         "database ready",
         extra={"event": "service_database_ready", "extra_data": {
-            "documents": total_documents,
+            "documents": health.documents,
             "collection": SETTINGS.collection_name,
             "path": SETTINGS.db_path,
         }},
     )
-    if total_documents == 0:
-        log.warning(
-            "collection is EMPTY, every search will return no_results even "
-            "though the startup checks pass",
-            extra={"event": "service_collection_empty", "extra_data": {
-                "collection": SETTINGS.collection_name,
-                "fix": "python -m ingestion.ingest --all (or the tools profile)",
-            }},
-        )
-
-    metadata = collection.metadata or {}
-    if metadata.get("hnsw:space") != "cosine":
-        log.warning(
-            "collection does not use cosine space, similarity scores are meaningless",
-            extra={"event": "service_collection_metric_mismatch", "extra_data": {
-                "collection": SETTINGS.collection_name,
-                "hnsw_space": metadata.get("hnsw:space") or "unset",
-            }},
-        )
-
-    # Stored vectors and query vectors must come from the same model. Changing
-    # EMBEDDING_MODEL without re-indexing still returns results, but the
-    # scores are computed in two different spaces.
-    recorded_model = metadata.get("embedding_model")
-    if recorded_model and recorded_model != SETTINGS.model_name:
-        log.warning(
-            "collection was built with a different model, re-run "
-            "`python -m ingestion.ingest --index`",
-            extra={"event": "service_collection_model_mismatch", "extra_data": {
-                "collection": SETTINGS.collection_name,
-                "built_with": recorded_model,
-                "embedding_model": SETTINGS.model_name,
-            }},
-        )
+    _log_collection_health(collection, health)
 
 
 def _load_model(target_app: FastAPI) -> None:
@@ -458,40 +461,18 @@ def ready() -> JSONResponse:
     `_load_model` sets, so code that assigns `app.state.model` directly reports
     nulls there.
     """
-    problems: list[str] = []
-    documents = 0
-    metadata: dict = {}
-
-    try:
-        collection = app.state.collection
-        documents = collection.count()
-        metadata = collection.metadata or {}
-    except Exception as exc:  # noqa: BLE001 - readiness must report, not raise
+    collection = app.state.collection
+    health = check_collection(collection)
+    if health.cause is not None:
         log.exception(
             "collection unavailable",
             extra={"event": "service_collection_unavailable", "extra_data": {
-                "error_type": type(exc).__name__,
+                "error_type": type(health.cause).__name__,
             }},
+            exc_info=health.cause,
         )
-        problems.append("collection unavailable")
-
-    if not problems:
-        if documents == 0:
-            problems.append(
-                "collection is empty: run `python -m ingestion.ingest --all` (or the tools "
-                "profile) before serving searches"
-            )
-        if metadata.get("hnsw:space") != "cosine":
-            problems.append(
-                "collection does not use hnsw:space=cosine: similarity scores "
-                "are meaningless"
-            )
-        recorded_model = metadata.get("embedding_model")
-        if recorded_model and recorded_model != SETTINGS.model_name:
-            problems.append(
-                f"collection was built with model '{recorded_model}' but "
-                f"EMBEDDING_MODEL is '{SETTINGS.model_name}': re-run 'python -m ingestion.ingest --index'"
-            )
+    problems = list(health.problems)
+    documents = health.documents
 
     # Successful-run history remains separate from blocked OAI sync state:
     # a malformed source record must alert operators without making a usable
@@ -503,7 +484,7 @@ def ready() -> JSONResponse:
     payload = {
         "status": "ok" if not problems else "not_ready",
         "documents": documents,
-        "metric": metadata.get("hnsw:space"),
+        "metric": health.metric,
         "model": SETTINGS.model_name,
         "max_seq_length": effective,
         "max_position_embeddings": ceiling,
