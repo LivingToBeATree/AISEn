@@ -27,6 +27,13 @@ def test_parameters_injected(make_api_client):
     assert by_name["filter[q]"]["description"]
 
 
+def test_filter_q_documents_max_length(make_api_client):
+    make_api_client()
+    params = _journal_get(app.openapi())["parameters"]
+    by_name = {p["name"]: p for p in params}
+    assert by_name["filter[q]"]["schema"]["maxLength"] == 512
+
+
 def test_200_content_ref(make_api_client):
     make_api_client()
     content = _journal_get(app.openapi())["responses"]["200"]["content"]

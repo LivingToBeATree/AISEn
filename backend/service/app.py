@@ -624,28 +624,21 @@ def _custom_openapi() -> dict:
         components[name] = model_schema
 
     journal_get = schema["paths"]["/api/v1/journals"]["get"]
-    bounds = {
-        "q": {"type": "string", "minLength": 1},
-        "threshold": {
-            "type": "number",
-            "minimum": THRESHOLD_MIN,
-            "maximum": THRESHOLD_MAX,
-        },
-        "size": {"type": "integer", "minimum": 1, "maximum": SETTINGS.n_results},
-        "number": {"type": "integer", "minimum": 1},
-    }
+    param_properties = JournalParams.model_json_schema()["properties"]
     parameters = []
     for field_name, field in JournalParams.model_fields.items():
-        param_schema = dict(bounds[field_name])
-        if not field.is_required():
-            param_schema["default"] = field.default
+        property_schema = {
+            key: value
+            for key, value in param_properties[field.alias].items()
+            if key not in ("title", "description")
+        }
         parameters.append(
             {
                 "name": field.alias,
                 "in": "query",
                 "required": field.is_required(),
                 "description": field.description,
-                "schema": param_schema,
+                "schema": property_schema,
             }
         )
     journal_get["parameters"] = parameters
