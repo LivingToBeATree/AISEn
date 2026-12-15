@@ -46,7 +46,7 @@ from service.ratelimit import SlidingWindowLimiter
 from service.ranking import SearchResult, metadata_text, rank_results
 from service.readiness import check_collection
 from service.summaries import (
-    GUIDANCE, LLMError, SummaryError, build_prompt, log,
+    GUIDANCE, GeminiSummary, LLMError, SummaryError, build_prompt, log,
     sanitize_citations, summarize_with_llm, _no_results_hints, _summarize,
 )
 
@@ -257,7 +257,7 @@ def _load_model(target_app: FastAPI) -> None:
             "max_position_embeddings": target_app.state.model_window[1],
         }},
     )
-    target_app.state.summarize = summarize_with_llm
+    target_app.state.summarize = GeminiSummary()
 
     gemini_model = os.getenv("GEMINI_MODEL")
     if not (os.getenv("GEMINI_API_KEY") and gemini_model):
@@ -519,7 +519,11 @@ async def journals(request: Request):
         else:
             try:
                 summary = await _summarize(
-                    app.state.summarize, params.q, results, SETTINGS.llm_timeout_seconds
+                    app.state.summarize,
+                    params.q,
+                    results,
+                    SETTINGS.llm_timeout_seconds,
+                    SETTINGS.summary_top_k,
                 )
                 status = "full"
             except SummaryError as exc:

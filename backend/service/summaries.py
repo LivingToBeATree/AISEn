@@ -9,10 +9,10 @@ Conventions in this file:
 import asyncio
 import os
 import re
+from typing import Protocol
 
 from starlette.concurrency import run_in_threadpool
 
-from common.config import SETTINGS
 from common.log import configure_logging
 from service.ranking import SearchResult
 
@@ -30,6 +30,12 @@ class LLMError(Exception):
 
 class SummaryError(Exception):
     """Internal signal: the summary step failed, mapped to `summary_error`."""
+
+
+class Summary(Protocol):
+    """The summary step: turns the query and results into a short answer."""
+
+    def __call__(self, query: str, results: list[SearchResult]) -> str: ...
 
 
 PROMPT_TEMPLATE = (
@@ -71,6 +77,14 @@ def sanitize_citations(text: str, valid: set[int]) -> str:
         return " ".join(f"[{n}]" for n in kept)
 
     return _CITATION.sub(keep, text)
+
+
+class GeminiSummary:
+    """The real summary adapter. Reads `GEMINI_API_KEY` and `GEMINI_MODEL` at
+    call time, so tests can set and clear them."""
+
+    def __call__(self, query: str, results: list[SearchResult]) -> str:
+        return summarize_with_llm(query, results)
 
 
 def summarize_with_llm(query: str, results: list[SearchResult]) -> str:
@@ -123,14 +137,16 @@ def _no_results_hints(
 
 
 async def _summarize(
-    summarize, query: str, results: list[SearchResult], timeout: float
+    summarize: Summary,
+    query: str,
+    results: list[SearchResult],
+    timeout: float,
+    top_k: int,
 ) -> str:
     """Run the summary step with a timeout, translating failures for the user."""
     try:
         return await asyncio.wait_for(
-            run_in_threadpool(
-                summarize, query, results[: SETTINGS.summary_top_k]
-            ),
+            run_in_threadpool(summarize, query, results[:top_k]),
             timeout=timeout,
         )
     except asyncio.TimeoutError:
