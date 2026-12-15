@@ -658,10 +658,9 @@ def test_journal_write_resolves_the_module_under_main(tmp_path):
     # because this process already has `ingestion.ingest` in `sys.modules`, and
     # deleting it here would break the rest of the run.
     #
-    # Two lookups go through `__main__`, and this one run has to prove both:
-    # `journal._write` and `index._ingest_module()`. Each is read from disk, not
-    # from a call log, so a module that resolves but writes the wrong path still
-    # fails.
+    # A lookup goes through `__main__`, and this one run has to prove it:
+    # `journal._write`. It is read from disk, not from a call log, so a module
+    # that resolves but writes the wrong path still fails.
     document = {
         "title": "Judul",
         "description": "Abstrak",
@@ -705,12 +704,9 @@ def test_journal_write_resolves_the_module_under_main(tmp_path):
         "    def delete_collection(self, name):\n"
         "        pass\n"
         # The shape `python -m ingestion.ingest` leaves behind: the module under
-        # `__main__`, the only names the two lookups need.
+        # `__main__`, the only name the lookup needs.
         "main = types.ModuleType('__main__')\n"
         "main._atomic_write = journal._atomic_write\n"
-        "main.chromadb = types.SimpleNamespace(\n"
-        "    PersistentClient=lambda **kwargs: Client(),\n"
-        ")\n"
         "sys.modules['__main__'] = main\n"
         # 1. `journal._write` -- the stage-1 artifact write is a real write.
         #    (`_write_harvest_journal_snapshot` is gone: sync no longer compacts
@@ -720,9 +716,8 @@ def test_journal_write_resolves_the_module_under_main(tmp_path):
         f"    __import__('pathlib').Path({str(journal_path)!r}),\n"
         "    json.dumps({'oai_identifier': 'oai:probe:1', 'title': 'Judul'}) + '\\n',\n"
         ")\n"
-        # 2. `index._ingest_module()` -- `build_index` touches it first at
-        #    line 428; the run then writes the resume state through
-        #    `journal._write`, so the file on disk proves both sites ran.
+        # 2. `build_index` -- the run then writes the resume state through
+        #    `journal._write`, so the file on disk proves it ran.
         "index.build_index(\n"
         f"    json_path={str(data_path)!r}, db_path={str(db_path)!r},\n"
         "    model=Model(), client=Client(), fresh=True,\n"
@@ -749,19 +744,17 @@ def test_cli_entry_point_runs_under_python_dash_m():
     # The bug survived six refactor branches because no test ran the command the
     # way an operator does. Every other test imports `ingestion.ingest`, which
     # registers it under the package name. `python -m` registers it as `__main__`
-    # and never under the package name, and `journal._write` and
-    # `index._ingest_module()` both need that fallback. Only a real subprocess
-    # reproduces the registration.
+    # and never under the package name, and `journal._write` needs that fallback.
+    # Only a real subprocess reproduces the registration.
     #
     # The run is done in-process with `runpy._run_module_as_main`, the same helper
     # CPython's `-m` invokes, so `__main__` is the ingest module itself and
     # `ingestion.ingest` is absent from `sys.modules` -- exactly the shape that
     # broke. `runpy.run_module` is not used: it does not register the module under
     # `__main__` at all unless `alter_sys=True`, so it cannot reproduce `-m`
-    # registration either way. `--help` would also pass without
-    # the fallback, because argparse exits before any stage touches it; the two
-    # lookups are the load-bearing part, exercised below without network, Chroma
-    # or the model.
+    # registration either way. `--help` would also pass without the fallback,
+    # because argparse exits before any stage touches it; the `journal._write`
+    # lookup is the load-bearing part, exercised without network, Chroma or model.
     script = (
         "import sys, types, tempfile, pathlib, shutil, runpy\n"
         "sys.argv = ['ingestion.ingest']\n"
@@ -770,18 +763,13 @@ def test_cli_entry_point_runs_under_python_dash_m():
         "except SystemExit:\n"
         "    pass\n"
         "assert 'ingestion.ingest' not in sys.modules\n"
-        "# Precondition for the lookups below: registered as `__main__` only.\n"
-        "from ingestion import journal, index\n"
+        "# Precondition for the lookup below: registered as `__main__` only.\n"
+        "from ingestion import journal\n"
         "tmpdir = pathlib.Path(tempfile.mkdtemp())\n"
         "try:\n"
         "    path = tmpdir / 'probe.json'\n"
         "    journal._write(path, 'hi')\n"
         "    assert path.read_text() == 'hi'\n"
-        "    fake = types.ModuleType('ingestion.ingest')\n"
-        "    sys.modules['ingestion.ingest'] = fake\n"
-        "    assert index._ingest_module() is fake\n"
-        "    del sys.modules['ingestion.ingest']\n"
-        "    assert index._ingest_module() is sys.modules['__main__']\n"
         "finally:\n"
         "    shutil.rmtree(tmpdir, ignore_errors=True)\n"
         "print('ok')\n"
@@ -807,37 +795,11 @@ def test_cli_entry_point_runs_under_python_dash_m():
         f"stdout:\n{help_result.stdout}\nstderr:\n{help_result.stderr}"
     )
 
-def test_ingest_module_lookup_names_the_entry_point_when_both_keys_miss(
-    monkeypatch,
-):
-    # Both lookups can miss: a test process that imported `ingestion.index`
-    # without importing `ingestion.ingest`, and a `__main__` that is the test
-    # runner rather than the CLI. The old body returned `None`, so the first
-    # caller failed with `AttributeError: 'NoneType' object has no attribute
-    # 'chromadb'` several frames away, naming Chroma instead of the entry point.
-    #
-    # Patch the `sys` name inside `index` with a stub, not the real `dict.get`
-    # or the real `sys.modules`: either would break every other import in this
-    # process. The stub only has to reject the two keys `_ingest_module` reads.
-    class MissingModules:
-        def get(self, name, default=None):
-            return None
-
-    class StubSys:
-        modules = MissingModules()
-
-    monkeypatch.setattr(index_module, "sys", StubSys)
-
-    with pytest.raises(RuntimeError) as excinfo:
-        index_module._ingest_module()
-
-    assert "python -m ingestion.ingest" in str(excinfo.value)
-
 def test_journal_write_lookup_names_the_entry_point_when_both_keys_miss(
     monkeypatch, tmp_path
 ):
-    # `_write` reads both of the same keys `_ingest_module` does, and both can
-    # miss in the same ways. The old body returned `None`, so the write failed
+    # `_write` reads the same two keys as the lookup, and both can miss in
+    # the same ways. The old body returned `None`, so the write failed
     # with `AttributeError: 'NoneType' object has no attribute '_atomic_write'`
     # from inside the write path -- after the harvest had already done its work.
     #

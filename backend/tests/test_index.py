@@ -104,7 +104,7 @@ def _index_settings(tmp_path, monkeypatch, client, ingest_settings, n=3):
     )
     monkeypatch.setattr(ingest.chromadb, "PersistentClient", lambda path: client)
     # These tests are about the history counts: no weights, and no torch import.
-    monkeypatch.setattr(ingest, "resolve_device", lambda *a, **k: "cpu")
+    monkeypatch.setattr(index_module, "resolve_device", lambda *a, **k: "cpu")
     monkeypatch.setitem(
         sys.modules,
         "sentence_transformers",
@@ -1218,7 +1218,7 @@ def test_up_to_date_does_not_resolve_a_device(tmp_path, monkeypatch):
     def explode(*args, **kwargs):
         raise AssertionError("the up-to-date path must not resolve a device")
 
-    monkeypatch.setattr(ingest, "resolve_device", explode)
+    monkeypatch.setattr(index_module, "resolve_device", explode)
 
     assert index_module.build_index(json_path=json_path, client=client, backup=False) == 3
 
@@ -1235,7 +1235,7 @@ def test_build_index_loads_the_model_on_the_resolved_device(tmp_path, monkeypatc
         def encode(self, documents, batch_size=64, show_progress_bar=False):
             return FakeEmbeddings([[1.0, 0.0] for _ in documents])
 
-    monkeypatch.setattr(ingest, "resolve_device", lambda *a, **k: "cuda")
+    monkeypatch.setattr(index_module, "resolve_device", lambda *a, **k: "cuda")
     monkeypatch.setitem(
         sys.modules,
         "sentence_transformers",
@@ -1267,7 +1267,7 @@ def test_build_index_records_the_device_that_created_the_collection(
         def encode(self, documents, batch_size=64, show_progress_bar=False):
             return FakeEmbeddings([[1.0, 0.0] for _ in documents])
 
-    monkeypatch.setattr(ingest, "resolve_device", lambda *a, **k: "cuda")
+    monkeypatch.setattr(index_module, "resolve_device", lambda *a, **k: "cuda")
     monkeypatch.setitem(
         sys.modules,
         "sentence_transformers",
@@ -1303,7 +1303,7 @@ def test_build_index_logs_the_model_window(tmp_path, monkeypatch, caplog):
         def encode(self, documents, batch_size=64, show_progress_bar=False):
             return FakeEmbeddings([[1.0, 0.0] for _ in documents])
 
-    monkeypatch.setattr(ingest, "resolve_device", lambda *a, **k: "cpu")
+    monkeypatch.setattr(index_module, "resolve_device", lambda *a, **k: "cpu")
     monkeypatch.setitem(
         sys.modules,
         "sentence_transformers",

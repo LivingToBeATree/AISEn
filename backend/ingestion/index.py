@@ -5,19 +5,10 @@ Chroma collection: the stable-ID scheme, the corpus fingerprint, the resume
 state, the vector cache, and the four entry points `build_index`,
 `upsert_index`, `delete_index_records` and `query_demo`.
 
-Three names are resolved through the `ingest` module on purpose, so a
-`monkeypatch.setattr(ingest, ...)` still reaches the code that moved:
-
-* `_atomic_write` -- via `journal._write`, which resolves the name on the
-  `ingest` module at call time; `tests/test_ingest.py` substitutes it directly.
-* `resolve_device` -- resolved from the `ingest` module at the site that uses
-  it, because the test suite patches `ingest.resolve_device`, not this module's.
-  Resolving the module-local name here would leave that patch dead and the
-  tests would pass while observing nothing. This one is load-bearing.
-* `chromadb` -- routed through the `ingest` module too, but only on principle:
-  `ingest.chromadb` and this module's own `import chromadb` are the same module
-  object, so patching `ingest.chromadb.PersistentClient` would already reach the
-  code here. Belt-and-braces, not load-bearing.
+The index reads Chroma and resolves the embedding device through this module's
+own imports (`chromadb`, `common.device.resolve_device`), so tests patch them
+on this module. Durable writes go through `journal._write`, which resolves
+`_atomic_write` on the `ingest` module so `tests/test_ingest.py` can substitute it.
 """
 
 from __future__ import annotations
@@ -27,13 +18,14 @@ import json
 import logging
 import os
 import shutil
-import sys
 import time
 from pathlib import Path
 from typing import Sequence
 
+import chromadb
 import numpy as np
 
+from common.device import resolve_device
 from common.model_window import model_windows
 from service.ranking import rank_results
 from . import settings
@@ -56,37 +48,6 @@ MASS_DELETE_LIMIT = 0.10
 BUILD_HEADROOM_FACTOR = 1.0
 
 
-def _ingest_module():
-    """The `ingest` module, so patches on it keep reaching this module.
-
-    `resolve_device` must be resolved here: the test suite patches
-    `ingest.resolve_device`, and resolving the module-local name would leave that
-    patch dead. Routing `chromadb` through here is belt-and-braces only --
-    `ingest.chromadb` and the module-local `chromadb` are the same object, so
-    patching `ingest.chromadb.PersistentClient` is visible either way. Do not
-    "simplify" the `resolve_device` lookup away; the `chromadb` one is optional.
-
-    The module-name lookup covers both entry points. The suite does
-    `from ingestion import ingest`, which registers `ingestion.ingest`; the
-    production entry point is `python -m ingestion.ingest`, which registers the
-    module as `__main__` and never under its package name. Keying only on
-    `__package__ + ".ingest"` therefore raised `KeyError` the moment the CLI
-    touched Chroma.
-
-    When both lookups miss -- the module registered under some other name -- this
-    raises rather than returning `None`. Returning `None` turned the failure into
-    an `AttributeError: 'NoneType' object has no attribute 'chromadb'` at the
-    caller, several frames from the cause; the error here names the entry point.
-    """
-    module = sys.modules.get(__package__ + ".ingest") or sys.modules.get("__main__")
-    if module is None:
-        raise RuntimeError(
-            "ingestion.index needs the `ingest` module in sys.modules; run the CLI "
-            "as `python -m ingestion.ingest` or import `ingestion.ingest` first"
-        )
-    return module
-
-
 def delete_index_records(
     oai_identifiers: Sequence[str],
     db_path: str | None = None,
@@ -99,7 +60,6 @@ def delete_index_records(
     if not identifiers:
         return 0
 
-    chromadb = _ingest_module().chromadb
     client = client or chromadb.PersistentClient(path=db_path)
     try:
         collection = client.get_collection(name=s.collection_name)
@@ -291,7 +251,6 @@ def _resumable_stored_ids(
     the collection is a complete answer to a different question.
     """
     s = settings.get()
-    chromadb = _ingest_module().chromadb
     if fresh or state is None or state.get("phase") != "building":
         try:
             client.delete_collection(name=s.collection_name)
@@ -349,7 +308,7 @@ def _existing_collection(client):
     """
     try:
         return client.get_collection(name=settings.get().collection_name)
-    except _ingest_module().chromadb.errors.NotFoundError:
+    except chromadb.errors.NotFoundError:
         return None
 
 
@@ -675,7 +634,6 @@ def build_index(
     # Phase 2 decides what still has to happen, so ask it before encoding: on a
     # `building`-phase resume the rows already in the collection never need a
     # vector again, and encoding them would waste the longest stage.
-    chromadb = _ingest_module().chromadb
     client = client or chromadb.PersistentClient(path=db_path)
 
     # A finished build leaves no resume state, only the collection, so the
@@ -770,7 +728,7 @@ def build_index(
     if model is None:
         from sentence_transformers import SentenceTransformer
 
-        device = _ingest_module().resolve_device(s.embed_device)
+        device = resolve_device(s.embed_device)
         if stats is not None:
             stats["device"] = device
         model = SentenceTransformer(model_name, device=device)
@@ -943,7 +901,6 @@ def upsert_index(
         raise ValueError(f"{json_path} must contain a JSON list of records.")
 
     model_name = s.model_name
-    chromadb = _ingest_module().chromadb
     client = client or chromadb.PersistentClient(path=db_path)
     collection = _existing_collection(client)
     if collection is None:
@@ -1120,7 +1077,7 @@ def upsert_index(
         if model is None:
             from sentence_transformers import SentenceTransformer
 
-            device = _ingest_module().resolve_device(s.embed_device)
+            device = resolve_device(s.embed_device)
             if stats is not None:
                 stats["device"] = device
             model = SentenceTransformer(model_name, device=device)
@@ -1261,7 +1218,7 @@ def query_demo(
     if model is None:
         from sentence_transformers import SentenceTransformer
 
-        device = _ingest_module().resolve_device(s.embed_device)
+        device = resolve_device(s.embed_device)
         model = SentenceTransformer(s.model_name, device=device)
         effective, ceiling = model_windows(model)
         log.info(
@@ -1275,7 +1232,6 @@ def query_demo(
         )
 
     if collection is None:
-        chromadb = _ingest_module().chromadb
         client = chromadb.PersistentClient(path=db_path)
         collection = client.get_collection(s.collection_name)
 
