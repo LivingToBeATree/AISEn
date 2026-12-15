@@ -292,7 +292,9 @@ need. `.env.example` is the full inventory with the reasoning for each value.
 | `THRESHOLD_DEFAULT` | `0.60` | Applied when a request omits the threshold |
 | `SUMMARY_TOP_K` | `5` | Results handed to the LLM; must be ≤ `SEARCH_N_RESULTS` |
 | `LLM_TIMEOUT_SECONDS` | `15` | Gemini budget before falling back to `list_only` |
-| `CORS_ALLOW_ORIGINS` | `*` | Comma-separated allowed origins |
+| `RATE_LIMIT_PER_MINUTE` | `60` | Per client IP requests per minute on `GET /api/v1/journals`; `<= 0` disables. Exceeding returns `429` `rate_limited` with `Retry-After` |
+| `RATE_LIMIT_LLM_PER_MINUTE` | `10` | Separate per client IP budget for the Gemini summary step; `<= 0` disables. Exceeding returns `list_only` with `summary_error` instead of `429` |
+| `CORS_ALLOW_ORIGINS` | — (none) | Comma-separated allowed origins; `*` allows every origin; empty keeps no origins |
 | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL` |
 | `LOG_FORMAT` | `text` | `text` for `[timestamp] [LEVEL] [logger]: message` followed by `event=...` and flattened `key=value` data; `json` for one JSON object per line when a collector reads it |
 | `LOG_FILE` | — | Also append logs to this file, e.g. `logs/aisen.log` |
@@ -716,7 +718,7 @@ docker compose -f docker/docker-compose.yml --env-file .env --profile tools run 
 | `status=no_results`, `guidance` says "Belum ada dokumen" | Collection is empty | Run `python -m ingestion.ingest --all` |
 | `docker compose -f docker/docker-compose.yml --env-file .env logs -f` shows an old traceback after a successful restart | `-f` replays the whole history, including the previous failed attempt | Use `docker compose -f docker/docker-compose.yml --env-file .env logs --tail 40 aisen-api`, and confirm with `docker inspect aisen-api --format '{{.State.Health.Status}}'` |
 | `422 Unprocessable Content` | Empty/whitespace `query`, or `threshold` outside 0.1–0.9 | Fix the request body |
-| Browser CORS error | Should not happen (`allow_origins=["*"]`) | Confirm the response carries `access-control-allow-origin: *` |
+| Browser CORS error | Expected when `CORS_ALLOW_ORIGINS` is unset (no origins allowed by default) | Set `CORS_ALLOW_ORIGINS` to the browser origin and confirm the response carries `access-control-allow-origin` |
 
 ## Known limitations
 

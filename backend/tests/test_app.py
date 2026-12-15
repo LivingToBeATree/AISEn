@@ -13,6 +13,7 @@ from common.config import SETTINGS
 from ingestion import paths as ingestion_paths
 from service import app, watch
 from service.app import app as api
+from service.ratelimit import SlidingWindowLimiter
 
 
 class FakeModel:
@@ -55,6 +56,8 @@ def make_client(distances, summarize=None, metadatas=None, raise_server_exceptio
     app.app.state.model = FakeModel()
     app.app.state.collection = FakeCollection(distances, metadatas)
     app.app.state.summarize = summarize or (lambda q, r: "Ringkasan [1]")
+    app._request_limiter.reset()
+    app._llm_limiter.reset()
     return TestClient(api, raise_server_exceptions=raise_server_exceptions)
 
 
@@ -80,6 +83,17 @@ def _no_history(monkeypatch, tmp_path):
 )
 def test_invalid_input_rejected(params):
     assert make_client([0.1]).get("/api/v1/journals", params=params).status_code == 422
+
+
+def test_query_longer_than_512_rejected():
+    response = make_client([0.1]).get("/api/v1/journals", params={"filter[q]": "a" * 513})
+    assert response.status_code == 422
+    assert response.json()["errors"][0]["source"]["pointer"] == "/filter/q"
+
+
+def test_query_of_exactly_512_accepted():
+    response = make_client([0.1]).get("/api/v1/journals", params={"filter[q]": "a" * 512})
+    assert response.status_code == 200
 
 
 # ---------- configuration through the environment ----------
@@ -249,17 +263,51 @@ def test_no_results_report_best_score():
     assert not any("turunkan threshold" in a.lower() for a in body["meta"]["guidance"])
 
 
-def test_cors_allows_frontend_from_other_origin():
-    # The demo can be served from any port/host; the preflight must not block.
+def test_cors_allows_frontend_from_other_origin(monkeypatch):
+    # A configured cross-origin client (the Vite dev server) must pass preflight.
+    import importlib
+
+    from common import config as settings
+
+    monkeypatch.setenv("CORS_ALLOW_ORIGINS", "http://localhost:3000")
+    try:
+        importlib.reload(settings)
+        reloaded = importlib.reload(app)
+        reloaded.app.state.model = FakeModel()
+        reloaded.app.state.collection = FakeCollection([0.1])
+        reloaded.app.state.summarize = lambda q, r: "Ringkasan [1]"
+        r = TestClient(reloaded.app).options(
+            "/api/v1/journals",
+            headers={
+                "Origin": "http://localhost:3000",
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+        assert r.status_code == 200
+        assert r.headers["access-control-allow-origin"] == "http://localhost:3000"
+    finally:
+        monkeypatch.delenv("CORS_ALLOW_ORIGINS", raising=False)
+        importlib.reload(settings)
+        importlib.reload(app)
+
+
+def test_cors_default_allows_no_origins():
+    # F6: a missing default must not open the API to every origin.
+    assert app.SETTINGS.cors_allow_origins == ()
+    kwargs = next(
+        middleware.kwargs
+        for middleware in app.app.user_middleware
+        if "allow_origins" in middleware.kwargs
+    )
+    assert kwargs["allow_origins"] == []
     r = make_client([0.1]).options(
         "/api/v1/journals",
         headers={
-            "Origin": "http://localhost:3000",
+            "Origin": "http://evil.example",
             "Access-Control-Request-Method": "GET",
         },
     )
-    assert r.status_code == 200
-    assert r.headers["access-control-allow-origin"] == "*"
+    assert "access-control-allow-origin" not in r.headers
 
 
 def test_empty_db_does_not_suggest_lowering_threshold():
@@ -513,6 +561,23 @@ def test_ready_flags_llm_configured(monkeypatch):
     assert make_client([0.1]).get("/ready").json()["llm_configured"] is True
 
 
+def test_ready_hides_underlying_collection_exception_text():
+    # A broken collection must not echo its exception text to /ready callers.
+    class BrokenCollection(FakeCollection):
+        def count(self):
+            raise RuntimeError("SECRET-DETAIL")
+
+    client = make_client([0.1])
+    app.app.state.collection = BrokenCollection([0.1])
+
+    response = client.get("/ready")
+
+    assert response.status_code == 503
+    body = response.text
+    assert "SECRET-DETAIL" not in body
+    assert any("unavailable" in problem for problem in response.json()["problems"])
+
+
 def test_ready_rejects_an_empty_or_non_cosine_index():
     empty = make_client([]).get("/ready")
     assert empty.status_code == 503
@@ -717,6 +782,26 @@ def test_real_marker_file_drives_ready_and_watcher_end_to_end(tmp_path, monkeypa
 def test_request_id_is_echoed():
     response = make_client([0.1]).get("/health", headers={"X-Request-ID": "abc123"})
     assert response.headers["X-Request-ID"] == "abc123"
+
+
+def test_invalid_request_id_is_not_echoed():
+    response = make_client([0.1]).get("/health", headers={"X-Request-ID": "bad id!"})
+    assert response.headers["X-Request-ID"] != "bad id!"
+    assert response.headers["X-Request-ID"]
+
+
+def test_security_headers_on_health():
+    response = make_client([0.1]).get("/health")
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+    assert response.headers["X-Frame-Options"] == "DENY"
+    assert response.headers["Referrer-Policy"] == "strict-origin-when-cross-origin"
+
+
+def test_content_security_policy_on_health():
+    response = make_client([0.1]).get("/health")
+    policy = response.headers["Content-Security-Policy"]
+    assert "default-src 'self'" in policy
+    assert "frame-ancestors 'none'" in policy
 
 
 def test_unhandled_error_returns_request_id():
@@ -1078,3 +1163,104 @@ def test_journals_url_identity_distinct_last_segments_are_distinct_ids():
     ids = [resource["id"] for resource in body["data"]]
     assert ids == ["first", "second"]
     assert len(set(ids)) == 2
+
+
+# ---------- rate limiting ----------
+def test_rate_limit_exceeded_returns_429_jsonapi_error():
+    client = make_client([0.1])
+    for _ in range(60):
+        assert client.get("/api/v1/journals", params={"filter[q]": "x"}).status_code == 200
+    r = client.get("/api/v1/journals", params={"filter[q]": "x"})
+    assert r.status_code == 429
+    assert r.headers["content-type"] == "application/vnd.api+json"
+    assert r.json()["errors"][0]["code"] == "rate_limited"
+    assert int(r.headers["retry-after"]) >= 1
+
+
+def test_rate_limit_can_be_disabled(monkeypatch):
+    monkeypatch.setenv("RATE_LIMIT_PER_MINUTE", "0")
+    import importlib
+    from common import config as settings
+    try:
+        importlib.reload(settings)
+        reloaded = importlib.reload(app)
+        reloaded.app.state.model = FakeModel()
+        reloaded.app.state.collection = FakeCollection([0.1])
+        reloaded.app.state.summarize = lambda q, r: "Ringkasan [1]"
+        client = TestClient(reloaded.app)
+        for _ in range(70):
+            assert client.get("/api/v1/journals", params={"filter[q]": "x"}).status_code == 200
+    finally:
+        monkeypatch.delenv("RATE_LIMIT_PER_MINUTE", raising=False)
+        importlib.reload(settings)
+        importlib.reload(app)
+
+
+def test_health_not_rate_limited(monkeypatch):
+    monkeypatch.setenv("RATE_LIMIT_PER_MINUTE", "1")
+    import importlib
+    from common import config as settings
+    try:
+        importlib.reload(settings)
+        reloaded = importlib.reload(app)
+        client = TestClient(reloaded.app)
+        for _ in range(5):
+            assert client.get("/health").status_code == 200
+    finally:
+        monkeypatch.delenv("RATE_LIMIT_PER_MINUTE", raising=False)
+        importlib.reload(settings)
+        importlib.reload(app)
+
+
+def test_llm_rate_limit_returns_list_only_without_calling_llm(monkeypatch):
+    monkeypatch.setenv("RATE_LIMIT_LLM_PER_MINUTE", "1")
+    import importlib
+    from common import config as settings
+    calls = []
+
+    def spy(q, r):
+        calls.append(q)
+        return "Ringkasan [1]"
+
+    try:
+        importlib.reload(settings)
+        reloaded = importlib.reload(app)
+        reloaded.app.state.model = FakeModel()
+        reloaded.app.state.collection = FakeCollection([0.1])
+        reloaded.app.state.summarize = spy
+        client = TestClient(reloaded.app)
+        first = client.get("/api/v1/journals", params={"filter[q]": "x"})
+        second = client.get("/api/v1/journals", params={"filter[q]": "x"})
+        assert first.status_code == 200 and first.json()["meta"]["status"] == "full"
+        assert second.status_code == 200
+        assert second.json()["meta"]["status"] == "list_only"
+        assert "batas" in second.json()["meta"]["summary_error"].lower()
+        assert len(calls) == 1
+    finally:
+        monkeypatch.delenv("RATE_LIMIT_LLM_PER_MINUTE", raising=False)
+        importlib.reload(settings)
+        importlib.reload(app)
+
+
+def test_rate_limiter_drops_expired_key_entry():
+    limiter = SlidingWindowLimiter(1, window=60.0, max_keys=10)
+    allowed, _ = limiter.check("ip-a", now=100.0)
+    assert allowed
+    # Window elapsed; a fresh check is allowed and key must not linger.
+    allowed, _ = limiter.check("ip-a", now=200.0)
+    assert allowed
+    assert len(limiter._hits) == 1
+
+
+def test_rate_limiter_caps_tracked_keys():
+    limiter = SlidingWindowLimiter(1, window=60.0, max_keys=3)
+    for i in range(20):
+        allowed, _ = limiter.check(f"ip-{i}", now=100.0 + i)
+        assert allowed
+        assert len(limiter._hits) <= 3
+
+
+def test_requests_below_limit_are_unaffected():
+    client = make_client([0.1])
+    for _ in range(5):
+        assert client.get("/api/v1/journals", params={"filter[q]": "x"}).status_code == 200

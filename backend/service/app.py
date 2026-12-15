@@ -31,6 +31,7 @@ from common.device import resolve_device
 from common.model_window import model_windows
 from common.bookkeeping import history_path, sync_failure_path
 from service import schemas
+from service.ratelimit import SlidingWindowLimiter
 from service.ranking import SearchResult, metadata_text, rank_results
 from service.summaries import (
     GUIDANCE, LLMError, SummaryError, build_prompt, log,
@@ -46,6 +47,28 @@ THRESHOLD_DEFAULT = SETTINGS.threshold_default
 APP_VERSION = "0.3.0"
 
 _OAI_EPRINTS = re.compile(r"oai:eprints2\.undip\.ac\.id:(\d+)")
+_REQUEST_ID_VALID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+# Security response headers, sent on every response. Swagger UI and ReDoc
+# pages cannot run under the strict CSP (they load scripts and styles from
+# the CDN and inject inline data), so their own paths get a relaxed policy.
+_SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "strict-origin-when-cross-origin",
+}
+_CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; "
+    "base-uri 'self'; form-action 'self'"
+)
+_DOCS_CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+    "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+    "img-src 'self' data: https://fastapi.tiangolo.com; "
+    "connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+)
+_DOCS_PATHS = frozenset({"/docs", "/redoc", "/openapi.json"})
 
 # Run bookkeeping lives under `TEMP_DIR`, beside the pipeline artifacts. The
 # serving image ships no `ingestion/` package, so `ingestion/paths.py` cannot be
@@ -94,10 +117,16 @@ def _last_oai_sync_failure() -> dict | None:
     except FileNotFoundError:
         return None
     except (OSError, ValueError) as error:
+        log.warning(
+            "OAI sync failure marker unreadable",
+            extra={"event": "service_oai_sync_failure_marker_unreadable", "extra_data": {
+                "error_type": type(error).__name__,
+            }},
+        )
         return {
             "status": "unknown",
             "kind": "oai_record",
-            "error": f"Could not read OAI sync failure marker: {error}",
+            "error": "Could not read OAI sync failure marker",
         }
     return failure if isinstance(failure, dict) else {
         "status": "unknown",
@@ -256,6 +285,22 @@ app.add_middleware(
 )
 
 
+# Process-local, per-client-IP limits (see service/ratelimit.py). One window
+# for search requests and a smaller one for the Gemini summary call.
+_request_limiter = SlidingWindowLimiter(SETTINGS.rate_limit_per_minute)
+_llm_limiter = SlidingWindowLimiter(SETTINGS.rate_limit_llm_per_minute)
+
+
+def _client_ip(request: Request) -> str:
+    """Limit key: the socket peer only.
+
+    `X-Forwarded-For` is deliberately ignored: unless a trusted proxy rewrite
+    is configured, honouring it would let any client pick a fresh key per
+    request and bypass the limit.
+    """
+    return request.client.host if request.client else "unknown"
+
+
 @app.middleware("http")
 async def request_context(request: Request, call_next):
     """Tag every request with an id and log one line per completed request.
@@ -263,7 +308,9 @@ async def request_context(request: Request, call_next):
     The id is echoed back in `X-Request-ID` and appears in the 500 body, so a
     user can quote one string that ties their report to this log.
     """
-    request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
+    request_id = request.headers.get("X-Request-ID")
+    if not request_id or not _REQUEST_ID_VALID.match(request_id):
+        request_id = uuid.uuid4().hex[:12]
     request.state.request_id = request_id
     started = time.perf_counter()
 
@@ -282,6 +329,13 @@ async def request_context(request: Request, call_next):
 
     duration_ms = (time.perf_counter() - started) * 1000
     response.headers["X-Request-ID"] = request_id
+    for name, value in _SECURITY_HEADERS.items():
+        response.headers[name] = value
+    response.headers["Content-Security-Policy"] = (
+        _DOCS_CONTENT_SECURITY_POLICY
+        if request.url.path in _DOCS_PATHS
+        else _CONTENT_SECURITY_POLICY
+    )
     log.info(
         "request",
         extra={"event": "service_request_completed", "extra_data": {
@@ -319,8 +373,9 @@ def _error_response(
     code: str,
     title: str,
     detail: str,
-    source: dict,
+    source: dict | None,
     request_id: str | None = None,
+    headers: dict | None = None,
 ) -> JSONResponse:
     """Build the JSON:API error envelope. `data` and `errors` never coexist."""
     error = {
@@ -328,15 +383,18 @@ def _error_response(
         "code": code,
         "title": title,
         "detail": detail,
-        "source": source,
     }
+    if source is not None:
+        error["source"] = source
     if request_id is not None:
         error["meta"] = {"request_id": request_id}
-    headers = {"X-Request-ID": request_id} if request_id is not None else None
+    response_headers = dict(headers or {})
+    if request_id is not None:
+        response_headers["X-Request-ID"] = request_id
     return JSONResponse(
         status_code=status,
         content={"jsonapi": {"version": "1.1"}, "errors": [error]},
-        headers=headers,
+        headers=response_headers or None,
         media_type=JSONAPI_MEDIA_TYPE,
     )
 
@@ -345,7 +403,7 @@ class JournalParams(BaseModel):
     model_config = ConfigDict(populate_by_name=True, str_strip_whitespace=True)
 
     q: str = Field(
-        ..., alias="filter[q]", min_length=1,
+        ..., alias="filter[q]", min_length=1, max_length=512,
         description="Free-text search query (Indonesian or English).",
     )
     threshold: float = Field(
@@ -409,7 +467,13 @@ def ready() -> JSONResponse:
         documents = collection.count()
         metadata = collection.metadata or {}
     except Exception as exc:  # noqa: BLE001 - readiness must report, not raise
-        problems.append(f"collection unavailable: {exc}")
+        log.exception(
+            "collection unavailable",
+            extra={"event": "service_collection_unavailable", "extra_data": {
+                "error_type": type(exc).__name__,
+            }},
+        )
+        problems.append("collection unavailable")
 
     if not problems:
         if documents == 0:
@@ -620,6 +684,28 @@ def _journal_links(base: str, params: JournalParams, total: int) -> dict:
 
 @app.get("/api/v1/journals")
 async def journals(request: Request):
+    client_ip = _client_ip(request)
+    allowed, retry_after = _request_limiter.check(client_ip)
+    if not allowed:
+        request_id = getattr(request.state, "request_id", "-")
+        log.warning(
+            "rate limited",
+            extra={"event": "service_rate_limited", "extra_data": {
+                "request_id": request_id,
+                "client_ip": client_ip,
+                "limit": SETTINGS.rate_limit_per_minute,
+            }},
+        )
+        return _error_response(
+            429,
+            "rate_limited",
+            "Too Many Requests",
+            "Terlalu banyak permintaan. Silakan coba lagi sebentar lagi.",
+            None,
+            request_id=request_id,
+            headers={"Retry-After": str(retry_after)},
+        )
+
     try:
         _check_media_types(request)
     except _MediaTypeError as exc:
@@ -652,14 +738,21 @@ async def journals(request: Request):
         status = "no_results"
         best_score, guidance = _no_results_hints(params.threshold, distances)
     else:
-        try:
-            summary = await _summarize(
-                app.state.summarize, params.q, results, SETTINGS.llm_timeout_seconds
-            )
-            status = "full"
-        except SummaryError as exc:
+        llm_allowed, _ = _llm_limiter.check(client_ip)
+        if not llm_allowed:
             status = "list_only"
-            summary_error = str(exc)
+            summary_error = (
+                "Batas permintaan ringkasan LLM tercapai. Coba lagi sebentar lagi."
+            )
+        else:
+            try:
+                summary = await _summarize(
+                    app.state.summarize, params.q, results, SETTINGS.llm_timeout_seconds
+                )
+                status = "full"
+            except SummaryError as exc:
+                status = "list_only"
+                summary_error = str(exc)
 
     # Assign the rank globally, then slice for the requested page.
     total = len(results)
@@ -855,6 +948,28 @@ def _custom_openapi() -> dict:
         },
     }
     journal_errors = {
+        "429": {
+            "description": "rate_limited error",
+            "examples": {
+                "rate_limited": {
+                    "summary": "The client exceeded its per-minute request budget.",
+                    "value": {
+                        "jsonapi": {"version": "1.1"},
+                        "errors": [
+                            {
+                                "status": "429",
+                                "code": "rate_limited",
+                                "title": "Too Many Requests",
+                                "detail": (
+                                    "Terlalu banyak permintaan. "
+                                    "Silakan coba lagi sebentar lagi."
+                                ),
+                            }
+                        ],
+                    },
+                }
+            },
+        },
         "406": {
             "description": "not_acceptable error",
             "examples": {
