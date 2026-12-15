@@ -10,20 +10,18 @@ Conventions in this file:
 
 import json
 import os
-import posixpath
 import re
 import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
-from urllib.parse import quote, urlparse
+from urllib.parse import quote
 
 import chromadb
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 
 from common.config import SETTINGS
@@ -31,6 +29,19 @@ from common.device import resolve_device
 from common.model_window import model_windows
 from common.bookkeeping import history_path, sync_failure_path
 from service import schemas
+from service.jsonapi import (
+    JSONAPI_MEDIA_TYPE,
+    JournalParams,
+    MediaTypeError,
+    _THRESHOLD_DEFAULT as THRESHOLD_DEFAULT,
+    _THRESHOLD_MAX as THRESHOLD_MAX,
+    _THRESHOLD_MIN as THRESHOLD_MIN,
+    bind_journals_params,
+    check_media_types,
+    error_response,
+    journal_id,
+    journal_links,
+)
 from service.ratelimit import SlidingWindowLimiter
 from service.ranking import SearchResult, metadata_text, rank_results
 from service.readiness import check_collection
@@ -39,15 +50,10 @@ from service.summaries import (
     sanitize_citations, summarize_with_llm, _no_results_hints, _summarize,
 )
 
-# Threshold bounds are captured by `JournalParams` when the class is created,
-# so they must be module-level names rather than read from `SETTINGS` inline.
-THRESHOLD_MIN = SETTINGS.threshold_min
-THRESHOLD_MAX = SETTINGS.threshold_max
-THRESHOLD_DEFAULT = SETTINGS.threshold_default
-
+# Threshold bounds are re-exported from `service.jsonapi`, where
+# `JournalParams` captures them; tests read them from here.
 APP_VERSION = "0.3.0"
 
-_OAI_EPRINTS = re.compile(r"oai:eprints2\.undip\.ac\.id:(\d+)")
 _REQUEST_ID_VALID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 # Security response headers, sent on every response. Swagger UI and ReDoc
@@ -361,7 +367,7 @@ async def unhandled_exception(request: Request, exc: Exception) -> JSONResponse:
         extra={"event": "service_unhandled_error", "extra_data": {"request_id": request_id}},
         exc_info=exc,
     )
-    return _error_response(
+    return error_response(
         status=500,
         code="internal_error",
         title="Internal Server Error",
@@ -369,68 +375,6 @@ async def unhandled_exception(request: Request, exc: Exception) -> JSONResponse:
         source={"pointer": ""},
         request_id=request_id,
     )
-
-
-def _error_response(
-    status: int,
-    code: str,
-    title: str,
-    detail: str,
-    source: dict | None,
-    request_id: str | None = None,
-    headers: dict | None = None,
-) -> JSONResponse:
-    """Build the JSON:API error envelope. `data` and `errors` never coexist."""
-    error = {
-        "status": str(status),
-        "code": code,
-        "title": title,
-        "detail": detail,
-    }
-    if source is not None:
-        error["source"] = source
-    if request_id is not None:
-        error["meta"] = {"request_id": request_id}
-    response_headers = dict(headers or {})
-    if request_id is not None:
-        response_headers["X-Request-ID"] = request_id
-    return JSONResponse(
-        status_code=status,
-        content={"jsonapi": {"version": "1.1"}, "errors": [error]},
-        headers=response_headers or None,
-        media_type=JSONAPI_MEDIA_TYPE,
-    )
-
-
-class JournalParams(BaseModel):
-    model_config = ConfigDict(populate_by_name=True, str_strip_whitespace=True)
-
-    q: str = Field(
-        ..., alias="filter[q]", min_length=1, max_length=512,
-        description="Free-text search query (Indonesian or English).",
-    )
-    threshold: float = Field(
-        default=THRESHOLD_DEFAULT,
-        alias="filter[threshold]",
-        ge=THRESHOLD_MIN,
-        le=THRESHOLD_MAX,
-        description=(
-            "Minimum similarity (1 - cosine distance). Higher = stricter."
-        ),
-    )
-    size: int = Field(
-        default=10, alias="page[size]", ge=1, le=SETTINGS.n_results,
-        description="Page size, 1..SEARCH_N_RESULTS.",
-    )
-    number: int = Field(
-        default=1, alias="page[number]", ge=1,
-        description="1-based page number.",
-    )
-
-
-_JOURNAL_PARAM_ALIASES = tuple(
-    field.alias for field in JournalParams.model_fields.values()
-)
 
 
 @app.get("/health")
@@ -500,168 +444,15 @@ def ready() -> JSONResponse:
     return JSONResponse(status_code=200 if not problems else 503, content=payload)
 
 
-JSONAPI_MEDIA_TYPE = "application/vnd.api+json"
-_ALLOWED_CONTENT_TYPE_PARAMS = {"ext", "profile"}
-
-
-def _parse_media_type(value: str) -> tuple[str, dict[str, str]]:
-    """Split a media type into its lowercased base and its parameters."""
-    base, *params = [part.strip() for part in value.split(";")]
-    parsed: dict[str, str] = {}
-    for param in params:
-        if not param:
-            continue
-        key, _, val = param.partition("=")
-        parsed[key.strip().lower()] = val.strip().strip('"')
-    return base.lower(), parsed
-
-
-def _check_media_types(request: Request) -> None:
-    """415 on unusable request `Content-Type`, 406 on unusable `Accept`."""
-    content_type = request.headers.get("content-type")
-    if content_type:
-        base, params = _parse_media_type(content_type)
-        if base == JSONAPI_MEDIA_TYPE:
-            extra = set(params) - _ALLOWED_CONTENT_TYPE_PARAMS
-            if extra:
-                raise _media_error(
-                    415,
-                    "unsupported_media_type",
-                    "Unsupported Media Type",
-                    "Parameter Content-Type tidak didukung.",
-                    "header",
-                    "Content-Type",
-                )
-
-    accept = request.headers.get("accept")
-    if accept:
-        usable = False
-        for item in accept.split(","):
-            base, params = _parse_media_type(item)
-            if base == JSONAPI_MEDIA_TYPE:
-                # A JSON:API instance is unusable when it carries any
-                # parameter other than `ext` or `profile`; an unusable one is
-                # simply skipped, so the header may still be satisfiable by
-                # another instance or an alternative type.
-                if not (set(params) - _ALLOWED_CONTENT_TYPE_PARAMS):
-                    usable = True
-                    break
-            elif base in ("*/*", "application/*", "application/json"):
-                usable = True
-                break
-        if not usable:
-            raise _media_error(
-                406,
-                "not_acceptable",
-                "Not Acceptable",
-                "Header Accept tidak dapat dipenuhi.",
-                "header",
-                "Accept",
-            )
-
-
-class _MediaTypeError(Exception):
-    def __init__(self, response: JSONResponse) -> None:
-        self.response = response
-
-
-@app.exception_handler(_MediaTypeError)
-async def media_type_error(request: Request, exc: _MediaTypeError) -> JSONResponse:
-    """Render a `_MediaTypeError` raised outside the route body (dependencies).
+@app.exception_handler(MediaTypeError)
+async def media_type_error(request: Request, exc: MediaTypeError) -> JSONResponse:
+    """Render a `MediaTypeError` raised outside the route body (dependencies).
 
     The route catches this itself for the media-type checks, but a dependency
     runs before that `try`, so a bad query parameter would otherwise fall
     through to the catch-all 500 handler.
     """
     return exc.response
-
-
-def _media_error(
-    status: int, code: str, title: str, detail: str, parameter: str, name: str
-) -> _MediaTypeError:
-    return _MediaTypeError(
-        _error_response(status, code, title, detail, {"header": f"{parameter}: {name}"})
-    )
-
-
-def _journal_query_error(loc: tuple, message: str) -> JSONResponse:
-    """422 for a bad query parameter, with the pointer to the offending one.
-
-    `loc` is the pydantic location, e.g. `("filter[q]",)` or
-    `("page[size]",)`; the alias already carries the JSON:API spelling, so
-    the pointer is just the alias with `/` in place of the brackets.
-    """
-    alias = str(loc[0])
-    pointer = "/" + alias.replace("[", "/").replace("]", "")
-    return _error_response(
-        422,
-        "invalid_query_parameter",
-        "Unprocessable Entity",
-        message,
-        {"pointer": pointer},
-    )
-
-
-def _bind_journals_params(request: Request) -> JournalParams | JSONResponse:
-    """Bind `JournalParams` from the raw query string, or return the 422 response.
-
-    FastAPI binds a `BaseModel` dependency as a body model, which ignores the
-    field aliases and looks for `q` instead of `filter[q]`. Reading
-    `request.query_params` directly keeps the aliases (and their validation)
-    working.
-
-    This runs inside the route body rather than as a `Depends`: Starlette does
-    not reliably route an exception raised in a dependency through the
-    registered handlers, so the outer middleware re-raises it and the catch-all
-    turns it into a 500. Returning the error response here keeps the 422 on the
-    path that does reach the client.
-    """
-    values = request.query_params
-    try:
-        return JournalParams.model_validate(
-            {alias: values[alias] for alias in _JOURNAL_PARAM_ALIASES if alias in values}
-        )
-    except ValidationError as exc:
-        error = exc.errors()[0]
-        return _journal_query_error(error["loc"], error["msg"])
-
-
-def _journal_id(metadata: dict) -> str:
-    """Resolve a resource id from the metadata, in the contract's order."""
-    oai = metadata_text(metadata, "oai_identifier")
-    match = _OAI_EPRINTS.fullmatch(oai) if oai else None
-    if match:
-        return match.group(1)
-    if oai:
-        return oai
-    url = metadata_text(metadata, "url")
-    if url:
-        segments = [segment for segment in urlparse(url).path.split("/") if segment]
-        if segments:
-            return posixpath.splitext(segments[-1])[0]
-    raise ValueError("missing_identity")
-
-
-def _journal_links(base: str, params: JournalParams, total: int) -> dict:
-    """Build the collection links from the capped total."""
-
-    def link(number: int) -> str:
-        return (
-            f"{base}?filter[q]={params.q}"
-            f"&filter[threshold]={params.threshold}"
-            f"&page[size]={params.size}"
-            f"&page[number]={number}"
-        )
-
-    last = max(1, -(-total // params.size))  # ceil(total / size)
-    return {
-        "self": link(params.number),
-        "first": link(1),
-        "last": link(last),
-        "prev": link(params.number - 1) if params.number > 1 else None,
-        "next": link(params.number + 1) if params.number < last else None,
-    }
-
 
 @app.get("/api/v1/journals")
 async def journals(request: Request):
@@ -677,7 +468,7 @@ async def journals(request: Request):
                 "limit": SETTINGS.rate_limit_per_minute,
             }},
         )
-        return _error_response(
+        return error_response(
             429,
             "rate_limited",
             "Too Many Requests",
@@ -688,11 +479,11 @@ async def journals(request: Request):
         )
 
     try:
-        _check_media_types(request)
-    except _MediaTypeError as exc:
+        check_media_types(request)
+    except MediaTypeError as exc:
         return exc.response
 
-    params = _bind_journals_params(request)
+    params = bind_journals_params(request)
     if isinstance(params, JSONResponse):
         return params
 
@@ -746,7 +537,7 @@ async def journals(request: Request):
         for offset, result in enumerate(page):
             index = start + offset  # position in the whole filtered set
             metadata = metadatas[index] if index < len(metadatas) else {}
-            resource_id = _journal_id(metadata)
+            resource_id = journal_id(metadata)
             data.append(
                 {
                     "type": "journals",
@@ -768,7 +559,7 @@ async def journals(request: Request):
             "missing identity",
             extra={"event": "service_missing_identity", "extra_data": {"request_id": request_id}},
         )
-        return _error_response(
+        return error_response(
             500,
             "missing_identity",
             "Internal Server Error",
@@ -790,7 +581,7 @@ async def journals(request: Request):
 
     document = {
         "jsonapi": {"version": "1.1"},
-        "links": _journal_links(base, params, total),
+        "links": journal_links(base, params, total),
         "meta": {
             "query": params.q,
             "threshold": params.threshold,

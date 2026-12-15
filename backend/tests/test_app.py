@@ -105,13 +105,16 @@ def test_threshold_bounds_from_environment_are_used(monkeypatch):
     import importlib
 
     from common import config as settings
-    from service import summaries
+    from service import jsonapi, summaries
 
     monkeypatch.setenv("THRESHOLD_MIN", "0.4")
     monkeypatch.setenv("THRESHOLD_MAX", "0.5")
     monkeypatch.setenv("THRESHOLD_DEFAULT", "0.45")
     try:
         importlib.reload(settings)
+        # `JournalParams` bounds live in `service.jsonapi` and are captured at
+        # import, so it must reload with the new settings like `app` does.
+        importlib.reload(jsonapi)
         reloaded = importlib.reload(app)
         # `_summarize` reads `SETTINGS.summary_top_k` from `service.summaries`,
         # so that module must reload too or it keeps the stale object.
@@ -138,6 +141,7 @@ def test_threshold_bounds_from_environment_are_used(monkeypatch):
         for name in ("THRESHOLD_MIN", "THRESHOLD_MAX", "THRESHOLD_DEFAULT"):
             monkeypatch.delenv(name, raising=False)
         importlib.reload(settings)
+        importlib.reload(jsonapi)  # restore the module to its default state
         importlib.reload(app)  # restore the module to its default state
         importlib.reload(summaries)
 
