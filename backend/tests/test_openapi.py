@@ -75,3 +75,59 @@ def test_live_body_members(make_api_client):
     resp = client.get("/api/v1/journals", params={"filter[q]": "x"})
     assert resp.status_code == 200
     assert set(resp.json()) == {"jsonapi", "links", "meta", "data"}
+
+
+def test_journal_200_example_validates_against_model(make_api_client):
+    from service.schemas import JournalsDocument
+
+    make_api_client()
+    examples = _journal_get(app.openapi())["responses"]["200"]["content"][
+        "application/vnd.api+json"
+    ]["examples"]
+    assert examples
+    for entry in examples.values():
+        validated = JournalsDocument.model_validate(entry["value"])
+        assert validated.model_dump(mode="json") == entry["value"]
+
+
+def test_journal_error_examples_validate_against_model(make_api_client):
+    from service.schemas import JSONAPIErrorResponse
+
+    make_api_client()
+    responses = _journal_get(app.openapi())["responses"]
+    for status in ("429", "406", "415", "422", "500"):
+        examples = responses[status]["content"]["application/vnd.api+json"][
+            "examples"
+        ]
+        assert examples
+        for entry in examples.values():
+            validated = JSONAPIErrorResponse.model_validate(entry["value"])
+            assert (
+                validated.model_dump(mode="json", exclude_none=True) == entry["value"]
+            )
+
+
+def test_ready_examples_validate_against_model(make_api_client):
+    from service.schemas import ReadyResponse
+
+    make_api_client()
+    responses = app.openapi()["paths"]["/ready"]["get"]["responses"]
+    for status in ("200", "503"):
+        examples = responses[status]["content"]["application/json"]["examples"]
+        assert examples
+        for entry in examples.values():
+            validated = ReadyResponse.model_validate(entry["value"])
+            assert validated.model_dump(mode="json") == entry["value"]
+
+
+def test_health_example_validates_against_model(make_api_client):
+    from service.schemas import HealthResponse
+
+    make_api_client()
+    examples = app.openapi()["paths"]["/health"]["get"]["responses"]["200"][
+        "content"
+    ]["application/json"]["examples"]
+    assert examples
+    for entry in examples.values():
+        validated = HealthResponse.model_validate(entry["value"])
+        assert validated.model_dump(mode="json") == entry["value"]
