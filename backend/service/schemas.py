@@ -1,9 +1,8 @@
 """Pydantic v2 response models for the API's OpenAPI document.
 
-These models describe bodies the service already returns; nothing here is
-imported by the running code. They exist so the OpenAPI hook in
-``service/app.py`` can reference named components instead of emitting inline
-schemas. Deliberately imports only ``typing`` and ``pydantic`` so this module
+These models are used by the routes to build responses and by the OpenAPI hook
+in ``service/app.py`` so it can reference named components instead of emitting
+inline schemas. Deliberately imports only ``typing`` and ``pydantic`` so this module
 stays free of ``service.app`` and ``common.config``.
 """
 

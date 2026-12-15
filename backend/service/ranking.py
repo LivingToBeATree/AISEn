@@ -6,9 +6,7 @@ importing the FastAPI application (lifespan, request models, LLM configuration).
 `ingestion`.
 """
 
-from typing import Literal
-
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 
 class SearchResult(BaseModel):
@@ -19,23 +17,6 @@ class SearchResult(BaseModel):
     abstract: str
     url: str
     date: str
-
-
-class SearchResponse(BaseModel):
-    query: str
-    threshold: float
-    count: int
-    results: list[SearchResult]
-    # full       : AI summary + journal list
-    # list_only  : LLM failed, journal list only (reason in `summary_error`)
-    # no_results : nothing passed the threshold, see `guidance`
-    status: Literal["full", "list_only", "no_results"]
-    summary: str | None = None  # citations are [n], n = `rank`
-    summary_error: str | None = None  # message for the user; they retry manually
-    # Best similarity found even though it missed the threshold. It tells apart
-    # "threshold is very strict" from "the database is empty".
-    best_score: float | None = None
-    guidance: list[str] = Field(default_factory=list)
 
 
 def metadata_text(metadata: dict | None, key: str) -> str:

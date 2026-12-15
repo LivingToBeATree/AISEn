@@ -594,7 +594,11 @@ async def journals(request: Request):
         },
         "data": data,
     }
-    return JSONResponse(content=document, media_type=JSONAPI_MEDIA_TYPE)
+    validated = schemas.JournalsDocument.model_validate(document)
+    return JSONResponse(
+        content=validated.model_dump(mode="json"),
+        media_type=JSONAPI_MEDIA_TYPE,
+    )
 
 
 def _custom_openapi() -> dict:

@@ -354,6 +354,19 @@ def test_full_result_leaves_best_score_empty():
     assert body["meta"]["best_score"] is None
 
 
+def test_journals_body_validates_against_journals_document():
+    from service.schemas import JournalsDocument
+
+    response = make_client([0.1]).get(
+        "/api/v1/journals", params={"filter[q]": "x"}
+    )
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("application/vnd.api+json")
+    body = response.json()
+    validated = JournalsDocument.model_validate(body)
+    assert validated.model_dump(mode="json") == body
+
+
 def test_full_result_with_summary():
     r = make_client([0.1, 0.2, 0.9]).get(
         "/api/v1/journals", params={"filter[q]": "x", "filter[threshold]": 0.5}
