@@ -72,8 +72,11 @@ def _write(path: Path, text: str) -> None:
     module = sys.modules.get(__package__ + ".ingest") or sys.modules.get("__main__")
     if module is None:
         raise RuntimeError(
-            "ingestion.journal cannot resolve the `ingest` module; run the CLI "
-            "as `python -m ingestion.ingest` or import `ingestion.ingest` first"
+            "ingestion.journal cannot find the ingest module in sys.modules: "
+            "neither `ingestion.ingest` nor `__main__` is it, so this process "
+            "did not start through a supported entry point. Durable writes "
+            "require `python -m ingestion.ingest` or an import of "
+            "`ingestion.ingest` before the write."
         )
     return module._atomic_write(path, text)
 
