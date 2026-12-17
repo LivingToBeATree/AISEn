@@ -1,35 +1,35 @@
+﻿import { useState } from "react";
 import { Search, X } from "lucide-react";
 
 interface SearchBarProps {
-  value: string;
-  onChange: (value: string) => void;
-  onSubmit: () => void;
-  placeholder?: string;
+  initialValue: string;
+  onSubmit: (value: string) => void;
   onClear: () => void;
+  placeholder?: string;
 }
 
 export default function SearchBar({
-  value,
-  onChange,
+  initialValue,
   onSubmit,
   onClear,
-  placeholder = "Cari penelitian, topik, atau penulis...",
+  placeholder = "Cari topik atau kata kunci penelitian...",
 }: SearchBarProps) {
+  const [value, setValue] = useState(initialValue);
+
   return (
     <form
-      data-search-bar
       onSubmit={(event) => {
         event.preventDefault();
-        onSubmit();
+        onSubmit(value);
       }}
       className="academia-search"
     >
-      <Search className="ml-3 h-5 w-5 shrink-0 text-[#85877f]" />
+      <Search className="ml-3 h-5 w-5 shrink-0 text-[#5e6058]" />
 
       <input
-        type="text"
+        type="search"
         value={value}
-        onChange={(event) => onChange(event.target.value)}
+        onChange={(event) => setValue(event.target.value)}
         placeholder={placeholder}
         aria-label="Kata kunci pencarian"
       />
@@ -37,17 +37,18 @@ export default function SearchBar({
       {value && (
         <button
           type="button"
-          onClick={onClear}
+          onClick={() => {
+            setValue("");
+            onClear();
+          }}
           aria-label="Hapus pencarian"
-          className="rounded-lg p-2 text-[#85877f] hover:bg-[#eeece4]"
+          className="rounded-lg p-2 text-[#5e6058] hover:bg-[#eeece4]"
         >
           <X className="h-4 w-4" />
         </button>
       )}
 
-      <button type="submit">
-        Cari
-      </button>
+      <button type="submit">Cari</button>
     </form>
   );
 }

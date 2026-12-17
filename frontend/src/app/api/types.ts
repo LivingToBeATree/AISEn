@@ -1,31 +1,31 @@
-export type HttpMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+﻿export type HttpMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 
-/** `null`/`undefined`/`""` akan dilewati (tidak dikirim ke server). */
+/** `null`/`undefined`/`""` values are omitted from the query string. */
 export type QueryParams = Record<string, string | number | boolean | null | undefined>;
 
 export interface RequestOptions {
-  /** Path relatif terhadap base URL, contoh: `"/search"`. */
+  /** Path relative to the base URL, e.g. "/api/v1/journals". */
   readonly url: string;
   readonly method: HttpMethod;
   readonly params?: QueryParams;
   readonly body?: unknown;
   readonly headers?: Record<string, string>;
-  /** Sinyal pembatalan dari pemanggil (mis. dari hook UI). */
+  /** Cancellation signal from the caller (e.g. a UI hook). */
   readonly signal?: AbortSignal;
-  /** Timeout khusus request ini dalam milidetik. Default: 15000. */
+  /** Per-request timeout in milliseconds. Default: config.apiTimeoutMs. */
   readonly timeoutMs?: number;
 }
 
 /**
- * Interceptor request: menerima opsi request, mengembalikan opsi baru.
- * Berjalan berurutan sesuai urutan deklarasi.
+ * Request interceptor: receives options, returns new options.
+ * Runs in declaration order.
  */
 export type RequestInterceptor = (
   options: RequestOptions
 ) => RequestOptions | Promise<RequestOptions>;
 
 export interface RequestContext {
-  /** ID unik request, dipakai untuk logging/tracing. */
+  /** Unique request id used for logging/tracing. */
   readonly requestId: string;
   readonly method: HttpMethod;
   readonly path: string;
@@ -33,15 +33,15 @@ export interface RequestContext {
 }
 
 export interface ResponseContext extends RequestContext {
-  /** URL lengkap yang dipanggil (baseUrl + path + query). */
+  /** Full URL (baseUrl + path + query). */
   readonly url: string;
   readonly status: number;
   readonly headers: Headers;
 }
 
 /**
- * Interceptor response: menerima payload yang sudah di-decode (JSON/teks),
- * mengembalikan payload baru. Berjalan berurutan sesuai urutan deklarasi.
+ * Response interceptor: receives the decoded payload and may transform it.
+ * Runs in declaration order.
  */
 export type ResponseInterceptor = (
   payload: unknown,
@@ -49,18 +49,17 @@ export type ResponseInterceptor = (
 ) => unknown | Promise<unknown>;
 
 export interface ApiClientConfig {
-  /** Default: `import.meta.env.VITE_API_BASE_URL`. */
+  /** Default: import.meta.env.VITE_API_BASE_URL. */
   readonly baseUrl?: string;
-  /** Default timeout dalam ms. Default: 15000. */
+  /** Default timeout in ms. */
   readonly defaultTimeoutMs?: number;
   /**
-   * Pengambil token auth untuk header `Authorization`.
-   * Default: membaca `localStorage["access_token"]`.
-   * Kirim `() => null` untuk menonaktifkan penuh.
+   * Auth token provider for the Authorization header.
+   * Disabled by default in the shared app client.
    */
   readonly getAccessToken?: () => string | null | undefined;
-  /** Aktifkan pembungkusan envelope `{ data, message, code }`. Default: `true`. */
-  readonly enableEnvelopeUnwrap?: boolean;
+  /** Enable auth header injection. Default: false. */
+  readonly enableAuth?: boolean;
   readonly requestInterceptors?: readonly RequestInterceptor[];
   readonly responseInterceptors?: readonly ResponseInterceptor[];
 }

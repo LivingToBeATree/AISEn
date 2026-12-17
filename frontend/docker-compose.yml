@@ -1,4 +1,4 @@
-name: aisen
+﻿name: aisen
 
 services:
   web:
@@ -6,20 +6,18 @@ services:
       context: .
       args:
         VITE_API_BASE_URL: ${VITE_API_BASE_URL:-/api}
-        VITE_API_TIMEOUT_MS: ${VITE_API_TIMEOUT_MS:-15000}
+        VITE_API_TIMEOUT_MS: ${VITE_API_TIMEOUT_MS:-30000}
         VITE_DEFAULT_THRESHOLD: ${VITE_DEFAULT_THRESHOLD:-0.60}
         VITE_RESULTS_PER_PAGE: ${VITE_RESULTS_PER_PAGE:-10}
-        VITE_SEARCH_DEBOUNCE_MS: ${VITE_SEARCH_DEBOUNCE_MS:-350}
-        VITE_RELEVANCE_LOW: ${VITE_RELEVANCE_LOW:-0.4}
-        VITE_RELEVANCE_MEDIUM: ${VITE_RELEVANCE_MEDIUM:-0.5}
-        VITE_RELEVANCE_HIGH: ${VITE_RELEVANCE_HIGH:-0.6}
+        VITE_RELEVANCE_LOW: ${VITE_RELEVANCE_LOW:-0.60}
+        VITE_RELEVANCE_MEDIUM: ${VITE_RELEVANCE_MEDIUM:-0.70}
+        VITE_RELEVANCE_HIGH: ${VITE_RELEVANCE_HIGH:-0.80}
     image: aisen-web:latest
     container_name: aisen-web
     environment:
       API_UPSTREAM: ${API_UPSTREAM:-http://aisen-api:8000}
       # nginx writes its own log lines (`$time_local`) and reads this at
-      # startup. The alpine image already carries /usr/share/zoneinfo, so no
-      # tzdata install is needed.
+      # startup. The alpine image already carries /usr/share/zoneinfo.
       TZ: ${TZ:-Asia/Jakarta}
     ports:
       - "${WEB_PORT:-3000}:8080"

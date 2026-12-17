@@ -1,10 +1,10 @@
-import { useEffect, useState } from "react";
+﻿import { useEffect, useState } from "react";
 
 import { buildUrl } from "./api";
 import { config } from "./config";
 import { logger } from "./logging";
 
-export type ApiStatus = "checking" | "ok" | "down";
+export type ApiStatus = "checking" | "ok" | "down" | "not_ready";
 
 interface ReadyBody {
   status?: string;
@@ -16,11 +16,10 @@ const RETRY_MS = 30_000;
 const TIMEOUT_MS = 5_000;
 
 /**
- * Check `/ready` once at boot, then retry every 30 s only while it is down.
+ * Check `/ready` once at boot, then retry every 30 s while it is not OK.
  *
- * Stops polling once the API answers, so a healthy deployment does not keep
- * running `COUNT` over the whole collection. The banner exists to make "the API
- * is unreachable" visible immediately instead of on the first search.
+ * Distinguishes "not ready" (API reachable but index/problem reported) from
+ * "down" (network/timeout/unexpected response).
  */
 export function useApiStatus(): { status: ApiStatus; detail: string | null } {
   const [status, setStatus] = useState<ApiStatus>("checking");
@@ -31,7 +30,7 @@ export function useApiStatus(): { status: ApiStatus; detail: string | null } {
     let timer: number | undefined;
 
     async function probe(): Promise<void> {
-      let ok = false;
+      let nextStatus: ApiStatus = "down";
       let message: string | null = null;
 
       try {
@@ -40,10 +39,15 @@ export function useApiStatus(): { status: ApiStatus; detail: string | null } {
           signal: AbortSignal.timeout(TIMEOUT_MS),
         });
         const body = (await response.json().catch(() => null)) as ReadyBody | null;
-        ok = response.ok && body?.status === "ok";
-        if (!ok) {
-          message =
-            body?.problems?.join("; ") || `HTTP ${response.status}`;
+        const ok = response.ok && body?.status === "ok";
+        if (ok) {
+          nextStatus = "ok";
+        } else if (response.status === 503 && body?.status === "not_ready") {
+          nextStatus = "not_ready";
+          message = body?.problems?.join("; ") || "Layanan belum siap.";
+        } else {
+          nextStatus = "down";
+          message = body?.problems?.join("; ") || `HTTP ${response.status}`;
         }
       } catch (error) {
         message = error instanceof Error ? error.message : "tidak dapat terhubung";
@@ -54,9 +58,9 @@ export function useApiStatus(): { status: ApiStatus; detail: string | null } {
         return;
       }
 
-      setStatus(ok ? "ok" : "down");
+      setStatus(nextStatus);
       setDetail(message);
-      if (!ok) {
+      if (nextStatus !== "ok") {
         timer = window.setTimeout(probe, RETRY_MS);
       }
     }

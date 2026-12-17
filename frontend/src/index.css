@@ -71,6 +71,13 @@ input {
   font: inherit;
 }
 
+/* Hide native search clear button; SearchBar renders its own. */
+input[type="search"]::-webkit-search-cancel-button,
+input[type="search"]::-webkit-search-decoration {
+  -webkit-appearance: none;
+  appearance: none;
+}
+
 button {
   cursor: pointer;
 }

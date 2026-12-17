@@ -1,8 +1,8 @@
-/**
+﻿/**
  * Base API client.
  *
- * Kontrak untuk konsumen: hanya pernah menghasilkan `T` atau melempar
- * `ApiError` — `Response` mentah tidak pernah bocor ke lapisan atas.
+ * Contract for consumers: only ever resolves with `T` or throws `ApiError`.
+ * Raw `Response` never escapes this layer.
  */
 
 import { serializeBody } from "./body";
@@ -18,7 +18,6 @@ import {
   createAuthInterceptor,
   createLoggingInterceptor,
   jsonHeadersInterceptor,
-  unwrapEnvelopeInterceptor,
 } from "./interceptors";
 import type {
   ApiClientConfig,
@@ -41,10 +40,6 @@ const JSON_CONTENT_TYPE = /json/i;
 type ShortcutOptions = Omit<RequestOptions, "method" | "url" | "body">;
 
 export interface ApiClient {
-  /**
-   * `T` adalah bentuk data SETELAH interceptor dijalankan
-   * (mis. envelope `{ data }` sudah dibuka).
-   */
   request<T>(options: RequestOptions): Promise<T>;
   get<T>(path: string, options?: ShortcutOptions): Promise<T>;
   post<T>(path: string, body?: unknown, options?: ShortcutOptions): Promise<T>;
@@ -53,22 +48,21 @@ export interface ApiClient {
   delete<T>(path: string, options?: ShortcutOptions): Promise<T>;
 }
 
-export function createApiClient(config: ApiClientConfig = {}): ApiClient {
-  const baseUrl = normalizeBaseUrl(config.baseUrl ?? DEFAULT_BASE_URL);
-  const defaultTimeoutMs = config.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const getAccessToken = config.getAccessToken ?? readAccessTokenFromStorage;
+export function createApiClient(apiConfig: ApiClientConfig = {}): ApiClient {
+  const baseUrl = normalizeBaseUrl(apiConfig.baseUrl ?? DEFAULT_BASE_URL);
+  const defaultTimeoutMs = apiConfig.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const getAccessToken = apiConfig.getAccessToken ?? readAccessTokenFromStorage;
 
   const requestInterceptors: readonly RequestInterceptor[] = [
     jsonHeadersInterceptor,
-    createAuthInterceptor(getAccessToken),
-    ...(config.requestInterceptors ?? []),
+    ...(apiConfig.enableAuth === false
+      ? []
+      : [createAuthInterceptor(getAccessToken)]),
+    ...(apiConfig.requestInterceptors ?? []),
   ];
 
   const responseInterceptors: readonly ResponseInterceptor[] = [
-    ...(config.enableEnvelopeUnwrap === false
-      ? []
-      : [unwrapEnvelopeInterceptor]),
-    ...(config.responseInterceptors ?? []),
+    ...(apiConfig.responseInterceptors ?? []),
   ];
 
   async function request<T>(options: RequestOptions): Promise<T> {
@@ -85,17 +79,16 @@ export function createApiClient(config: ApiClientConfig = {}): ApiClient {
       startedAt: Date.now(),
     };
 
-    // Echo the request id to the backend so its log line and this one join up.
     const headers: Record<string, string> = { ...intercepted.headers };
     const hasRequestId = Object.keys(headers).some(
-      (name) => name.toLowerCase() === "x-request-id"
+      (name) => name.toLowerCase() === "x-request-id",
     );
-    if (hasRequestId === false) {
+    if (!hasRequestId) {
       headers["X-Request-ID"] = context.requestId;
     }
 
     const timeoutSignal = AbortSignal.timeout(
-      intercepted.timeoutMs ?? defaultTimeoutMs
+      intercepted.timeoutMs ?? defaultTimeoutMs,
     );
     const signal = combineSignals([intercepted.signal, timeoutSignal]);
 
@@ -111,7 +104,7 @@ export function createApiClient(config: ApiClientConfig = {}): ApiClient {
       throw normalizeTransportError(cause, intercepted.signal, timeoutSignal);
     }
 
-    if (response.ok === false) {
+    if (!response.ok) {
       throw await createHttpError(response, intercepted.signal, timeoutSignal);
     }
 
@@ -154,17 +147,18 @@ export function createApiClient(config: ApiClientConfig = {}): ApiClient {
   return client;
 }
 
-/** Instance client default yang dipakai seluruh fitur. */
+/** Default app client. Auth is disabled (no login, avoid stale tokens). */
 const loggingInterceptor = createLoggingInterceptor(logger);
 
 export const apiClient: ApiClient = createApiClient({
+  enableAuth: false,
   requestInterceptors: [loggingInterceptor.request],
   responseInterceptors: [loggingInterceptor.response],
 });
 
 export function combineSignals(signals: readonly (AbortSignal | undefined)[]): AbortSignal {
   const defined = signals.filter(
-    (signal): signal is AbortSignal => signal !== undefined
+    (signal): signal is AbortSignal => signal !== undefined,
   );
 
   if (defined.length === 0) {
@@ -179,7 +173,7 @@ export function combineSignals(signals: readonly (AbortSignal | undefined)[]): A
 export function buildUrl(
   baseUrl: string,
   path: string,
-  params?: Record<string, string | number | boolean | null | undefined>
+  params?: Record<string, string | number | boolean | null | undefined>,
 ): string {
   const normalizedPath = path.startsWith("/") ? path : `/${path}`;
   const url = `${baseUrl.replace(/\/+$/, "")}${normalizedPath}`;
@@ -216,7 +210,7 @@ function createRequestId(): string {
 }
 
 export function readAccessTokenFromStorage(
-  key: string = TOKEN_STORAGE_KEY
+  key: string = TOKEN_STORAGE_KEY,
 ): string | null {
   try {
     return window.localStorage.getItem(key);
@@ -226,7 +220,6 @@ export function readAccessTokenFromStorage(
 }
 
 function buildRequestBody(options: RequestOptions): BodyInit | undefined {
-  // fetch melarang body pada GET — buang agar tidak error.
   if (options.method === "GET") {
     return undefined;
   }
@@ -236,9 +229,8 @@ function buildRequestBody(options: RequestOptions): BodyInit | undefined {
 function normalizeTransportError(
   cause: unknown,
   userSignal: AbortSignal | undefined,
-  timeoutSignal: AbortSignal
+  timeoutSignal: AbortSignal,
 ): ApiError {
-  // ApiError yang sudah jelas (mis. parse error) jangan dinormalisasi ulang.
   if (isApiError(cause)) {
     return cause;
   }
@@ -287,7 +279,6 @@ function normalizeTransportError(
   });
 }
 
-/** Kosong → `undefined`, JSON valid → objek, selain itu teks. */
 function decodePayload(text: string, contentType: string | null): unknown {
   if (text.length === 0) {
     return undefined;
@@ -296,17 +287,14 @@ function decodePayload(text: string, contentType: string | null): unknown {
   try {
     return JSON.parse(text);
   } catch (cause) {
-    // Server menyatakan JSON tapi isinya rusak → ini kegagalan nyata.
     if (contentType !== null && JSON_CONTENT_TYPE.test(contentType)) {
       throw new ApiError({
         kind: "parse",
         message: DEFAULT_USER_MESSAGES.parse,
-        detail: `Respons bukan JSON yang valid: ${truncate(text)}`,
+        detail: `Response is not valid JSON: ${truncate(text)}`,
         cause,
       });
     }
-
-    // Content-type tidak jelas: kembalikan teks mentah apa adanya.
     return text;
   }
 }
@@ -316,12 +304,13 @@ interface ParsedErrorBody {
   code?: string;
   details?: unknown;
   detail?: string;
+  requestId?: string;
 }
 
 async function createHttpError(
   response: Response,
   userSignal: AbortSignal | undefined,
-  timeoutSignal: AbortSignal
+  timeoutSignal: AbortSignal,
 ): Promise<ApiError> {
   const status = response.status;
   const kind = mapStatusToKind(status);
@@ -330,7 +319,6 @@ async function createHttpError(
   try {
     bodyText = await response.text();
   } catch (cause) {
-    // Body error gagal dibaca: tetap lempar ApiError berdasarkan status saja.
     if (userSignal?.aborted || timeoutSignal.aborted || isNamedError(cause, "AbortError")) {
       throw normalizeTransportError(cause, userSignal, timeoutSignal);
     }
@@ -338,24 +326,33 @@ async function createHttpError(
 
   const parsed = parseErrorBody(bodyText);
   const detail = truncate(parsed.detail ?? bodyText) || undefined;
+  const retryAfterSeconds = parseRetryAfter(response.headers.get("retry-after"));
+
+  let message = resolveUserMessage(kind, parsed.message);
+  if (kind === "rateLimited" && retryAfterSeconds !== undefined) {
+    message = `${message} (${retryAfterSeconds} detik)`;
+  }
 
   return new ApiError({
     kind,
-    message: resolveUserMessage(kind, parsed.message),
+    message,
     detail,
     status,
     code: parsed.code,
     details: parsed.details,
+    retryAfterSeconds,
   });
 }
 
-/**
- * `validation` memakai pesan server bila ada, diframe ulang agar jelas
- * (mis. "Permintaan tidak valid: query: Field required"); sisanya pesan default.
- */
 function resolveUserMessage(kind: ApiErrorKind, serverMessage?: string): string {
-  if (kind === "validation" && serverMessage && serverMessage.trim().length > 0) {
+  if (!serverMessage || serverMessage.trim().length === 0) {
+    return DEFAULT_USER_MESSAGES[kind];
+  }
+  if (kind === "validation") {
     return `Permintaan tidak valid: ${serverMessage.trim()}`;
+  }
+  if (kind === "rateLimited") {
+    return DEFAULT_USER_MESSAGES.rateLimited;
   }
   return DEFAULT_USER_MESSAGES[kind];
 }
@@ -364,10 +361,24 @@ function mapStatusToKind(status: number): ApiErrorKind {
   if (status === 401) return "unauthorized";
   if (status === 403) return "forbidden";
   if (status === 404) return "notFound";
+  if (status === 429) return "rateLimited";
   if (status === 400 || status === 422) return "validation";
   if (status >= 500) return "server";
   if (status >= 400) return "client";
   return "unknown";
+}
+
+function parseRetryAfter(raw: string | null): number | undefined {
+  if (!raw) return undefined;
+  const seconds = Number(raw.trim());
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.ceil(seconds);
+  }
+  const date = Date.parse(raw);
+  if (Number.isFinite(date)) {
+    return Math.max(0, Math.ceil((date - Date.now()) / 1000));
+  }
+  return undefined;
 }
 
 function parseErrorBody(text: string): ParsedErrorBody {
@@ -383,7 +394,30 @@ function parseErrorBody(text: string): ParsedErrorBody {
 
     const record = parsed as Record<string, unknown>;
 
-    // Error validasi FastAPI: `detail` berupa array { loc, msg, ... }.
+    if (Array.isArray(record.errors)) {
+      const firstError = record.errors.find(
+        (item): item is Record<string, unknown> =>
+          typeof item === "object" && item !== null,
+      );
+      if (firstError) {
+        const message = firstString(firstError, ["detail", "title"]);
+        const source = asRecord(firstError.source);
+        const sourceText = source
+          ? firstString(source, ["pointer", "header", "parameter"])
+          : undefined;
+        const meta = asRecord(firstError.meta);
+        const requestId = meta ? firstString(meta, ["request_id"]) : undefined;
+        const detailParts = [message, sourceText ? `source: ${sourceText}` : undefined, requestId ? `request_id: ${requestId}` : undefined];
+        return {
+          message: sourceText && message ? `${sourceText}: ${message}` : message,
+          code: firstString(firstError, ["code"]),
+          details: record.errors,
+          detail: detailParts.filter(Boolean).join(" | "),
+          requestId,
+        };
+      }
+    }
+
     if (Array.isArray(record.detail)) {
       const specifics = describeFastApiDetail(record.detail);
       return {
@@ -395,7 +429,7 @@ function parseErrorBody(text: string): ParsedErrorBody {
 
     const message = firstString(record, ["message", "detail", "error", "title"]);
     const code = firstString(record, ["code", "errorCode"]);
-    const details = record.errors ?? record.details ?? record.data;
+    const details = record.data ?? record.details;
 
     return {
       message,
@@ -408,21 +442,21 @@ function parseErrorBody(text: string): ParsedErrorBody {
   }
 }
 
-/** Ringkas `detail` FastAPI (array `{ loc, msg }`) jadi satu baris yang jelas. */
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
 function describeFastApiDetail(detail: readonly unknown[]): string | undefined {
   const parts: string[] = [];
 
   for (const item of detail) {
-    if (typeof item !== "object" || item === null) {
+    const record = asRecord(item);
+    if (!record || typeof record.msg !== "string" || record.msg.trim().length === 0) {
       continue;
     }
 
-    const record = item as Record<string, unknown>;
-    if (typeof record.msg !== "string" || record.msg.trim().length === 0) {
-      continue;
-    }
-
-    // `loc` biasanya ["body", "field"] — buang prefix "body".
     const locParts = Array.isArray(record.loc)
       ? record.loc.filter((part) => part !== "body").map(String)
       : [];
@@ -436,7 +470,7 @@ function describeFastApiDetail(detail: readonly unknown[]): string | undefined {
 
 function firstString(
   record: Record<string, unknown>,
-  keys: readonly string[]
+  keys: readonly string[],
 ): string | undefined {
   for (const key of keys) {
     const value = record[key];
@@ -451,5 +485,5 @@ function truncate(text: string, maxLength: number = MAX_ERROR_DETAIL_LENGTH): st
   if (text.length <= maxLength) {
     return text;
   }
-  return `${text.slice(0, maxLength)}…`;
+  return `${text.slice(0, maxLength)}...`;
 }

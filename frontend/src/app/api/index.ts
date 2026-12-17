@@ -1,4 +1,4 @@
-/** Import seluruh lapisan jaringan dari sini, bukan path internal. */
+﻿/** Import the network layer from here, not from internal paths. */
 
 export { apiClient, createApiClient, buildUrl, combineSignals, readAccessTokenFromStorage } from "./client";
 export type { ApiClient } from "./client";
@@ -39,11 +39,9 @@ export type {
 export {
   createAuthInterceptor,
   createLoggingInterceptor,
-  isApiEnvelope,
   jsonHeadersInterceptor,
-  unwrapEnvelopeInterceptor,
 } from "./interceptors";
-export type { ApiEnvelope, NetworkLogger } from "./interceptors";
+export type { NetworkLogger } from "./interceptors";
 
 export type {
   ApiClientConfig,
