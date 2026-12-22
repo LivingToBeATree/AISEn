@@ -70,8 +70,11 @@ it, searches still work but every response is `list_only`.
 
 ```bash
 curl http://localhost:8000/health
-# {"status":"ok","documents":1000,"llm_configured":true,"metric":"cosine"}
-# documents = however many records your harvest produced
+# {"status":"ok","version":"0.3.0","uptime_s":142.7}
+
+# /ready reports documents, metric, model, llm_configured, last_ingest and
+# problems; fields and 503 conditions are in docs/API.md#get-ready.
+curl http://localhost:8000/ready
 
 curl -G http://localhost:8000/api/v1/journals \
   --data-urlencode "filter[q]=faktor risiko stunting balita" \
@@ -149,8 +152,8 @@ docker compose -f docker/docker-compose.yml --env-file .env --profile tools run 
 
 `--profile tools` is needed because the service is hidden by default, so a plain
 `docker compose -f docker/docker-compose.yml --env-file .env up` still starts only the API. This
-is the Docker-only path: no `pip install`, and `--query` uses the same
-`rank_results()` as `GET /api/v1/journals`, so its scores match the API exactly.
+is the Docker-only path: no `pip install`; the `--query` ranking is in
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#dependency-rule).
 
 
 For the one-time migration from an older positional-ID collection, run a full
@@ -165,11 +168,9 @@ docker compose -f docker/docker-compose.yml --env-file .env --profile tools run 
 ```
 
 An unchanged record is skipped. A metadata-only change updates Chroma metadata
-without re-embedding the abstract. A deletion set larger than 10% of the
-collection is refused unless `--allow-mass-delete` is passed, so a truncated
-corpus cannot wipe the index in one run. `--upsert` refuses when the
-collection's `filter_version` differs from the corpus's; rebuild with `--index`
-after a filter change.
+without re-embedding the abstract. Guard rules (`filter_version` refusal, 10%
+mass-delete, `--allow-mass-delete`) and the missing-collection rebuild case are
+in [DATA.md](docs/DATA.md#--upsert-re-embed-metadata-only-and-delete).
 
 ### Incremental OAI-PMH sync
 
@@ -219,7 +220,8 @@ APP_UID=$(id -u) docker compose -f docker/docker-compose.yml --env-file .env --p
 ```
 
 The scheduled one-shot container uses the built `aisen-tools:latest` image; it
-mounts `data/`, not the host's `ingestion/` source tree. Rebuild this image after
+mounts `data/`, not the host's `ingestion/` source tree. The Ofelia job runs
+`python -m ingestion --sync` in that one-shot container. Rebuild this image after
 changes to ingestion code, the Dockerfile, or installed dependencies, before
 the next scheduled run. Restarting Ofelia alone does not update the image.
 
@@ -286,7 +288,7 @@ need. `.env.example` is the full inventory with the reasoning for each value.
 | `EMBED_DEVICE` | `auto` | `auto`, `cpu` or `cuda`. `auto` uses CUDA when torch can see a GPU; `cuda` fails at load time on a CPU-only build instead of falling back. Host runs only — the Compose files pin it for Docker |
 | `CUDA_TAG` | `cpu` | Torch wheel for the `tools` image: `cpu` or `cu126` for GPU ingestion. Read by Docker Compose, ignored by host runs. Changing it needs `build tools` |
 | `CHROMA_DB_PATH` | `./data/vector_db` | ChromaDB directory, relative to `backend/` |
-| `CHROMA_COLLECTION` | `undip_research_search` | Collection name |
+| `CHROMA_COLLECTION` | `undip_eprints2` | Collection name. An index built under the old default is not found under the new name: set `CHROMA_COLLECTION=undip_research_search` to keep using it, or rebuild with `python -m ingestion --all` |
 | `SEARCH_N_RESULTS` | `100` | Candidates fetched per query; also the maximum result count |
 | `THRESHOLD_MIN` / `THRESHOLD_MAX` | `0.1` / `0.9` | Accepted range for the request's `threshold` |
 | `THRESHOLD_DEFAULT` | `0.60` | Applied when a request omits the threshold |
@@ -301,7 +303,7 @@ need. `.env.example` is the full inventory with the reasoning for each value.
 | `TZ` | — (Compose: `Asia/Jakarta`) | IANA zone for the local clock. It sets the zone of application log timestamps and of the Ofelia cron schedule. Empty leaves the host's local zone unchanged |
 | `OAI_ENDPOINT` | `https://eprints2.undip.ac.id/cgi/oai2` | Harvest source |
 | `INGEST_TARGET` | `1000` | Valid records to harvest |
-| `INGEST_JSON_PATH` | `data/documents.json` | Legacy pre-filter corpus path. The index now reads the filter's `TEMP_DIR/refined.json`; this setting still locates `history.json` and the sync failure marker |
+| `INGEST_JSON_PATH` | `data/documents.json` | Legacy pre-filter corpus path: `--sync` refuses per-run `--json` or `--db` overrides that differ from the configured `INGEST_JSON_PATH` / `CHROMA_DB_PATH`. The index reads the filter's `TEMP_DIR/refined.json`; `history.json` and the sync failure marker live under `TEMP_DIR` |
 | `INSERT_BATCH_SIZE` | `1000` | Records per ChromaDB insert (cap ≈ 5,461) |
 | `EMBED_BATCH_SIZE` | `64` | Documents per embedding batch |
 | `PROGRESS_INTERVAL_SECONDS` | `5` | Minimum seconds between progress lines in long-running loops |
@@ -316,11 +318,11 @@ need. `.env.example` is the full inventory with the reasoning for each value.
 Ingestion flags (`--target`, `--endpoint`, `--json`, `--db`, `--progress-interval-seconds`,
 `--embed-chunk-size`, `--fresh`) still override the corresponding variables for a
 single run. The `--upsert` flag selects the incremental index-update path; it
-requires an index previously built with stable OAI record IDs. Unlike the other
-commands, `--sync` refuses per-run `--json` or `--db` overrides: its checkpoint
-and pending journal are shared under `TEMP_DIR` and must stay bound to the
-configured `INGEST_JSON_PATH` and `CHROMA_DB_PATH`. Change those environment
-settings and use a separate `TEMP_DIR` when intentionally changing the sync target. `--fresh` is also the only flag without an environment equivalent:
+requires an index previously built with stable OAI record IDs. `--sync` refuses
+per-run `--json` or `--db` overrides: see
+[Blocked incremental syncs](docs/DATA.md#blocked-incremental-syncs). Change the
+environment settings and use a separate `TEMP_DIR` when intentionally changing
+the sync target. `--fresh` is also the only flag without an environment equivalent:
 it exists to discard `TEMP_DIR`, so it is a per-run decision, not configuration.
 
 Invalid combinations stop the process at import time with a message naming the
@@ -350,10 +352,13 @@ pip install torch --index-url https://download.pytorch.org/whl/cu126  # match yo
 EMBED_DEVICE=auto python -m ingestion --index
 ```
 
-or the same `tools` image built with a CUDA wheel and given the card. `CUDA_TAG`
-in `.env` is the only build argument; it defaults to `cpu`, and `cu126` is the
-CUDA 12.6 index — the only CUDA 12 index that reaches far enough back for a
-Pascal card like the GTX 1050. Measured on a GTX 1050 with `torch 2.14.1+cu126`:
+or the same `tools` image built with a CUDA wheel and given the card. The image
+installs torch with
+`pip install torch --index-url https://download.pytorch.org/whl/${CUDA_TAG}`
+(`ARG CUDA_TAG=cpu`). `CUDA_TAG` in `.env` is the only build argument; it
+defaults to `cpu`, and `cu126` is the CUDA 12.6 index — the only CUDA 12 index
+that reaches far enough back for a Pascal card like the GTX 1050 (the CUDA wheel
+is ~2.5 GB). Measured on a GTX 1050 with `torch 2.14.1+cu126`:
 
 | device | 2,000 documents | docs/s | full 47,993 build |
 | --- | --- | --- | --- |
@@ -377,19 +382,23 @@ APP_UID=$(id -u) docker compose -f docker/docker-compose.yml \
 
 `run` reuses the image it already has, so a `CUDA_TAG` change without `build`
 encodes on the CPU with the old image — the log line `embedding device |
-device=cpu` is the tell.
+device=cpu` is the tell. `EMBED_DEVICE=cuda` on a CPU-only image fails at load
+time instead, and the error names `CUDA_TAG`, the overlay
+(`-f docker/docker-compose.gpu.yml`) and `build tools`.
 
-`docker/docker-compose.gpu.yml` is separate because `gpus: all` makes Docker
-refuse to create the container where the NVIDIA runtime is absent, and `tools`
-is also how the tests run on a CPU-only host. The overlay sets
-`EMBED_DEVICE=cuda`, so an image that cannot see the card fails at load time
-instead of encoding for an hour on the CPU.
+`docker/docker-compose.gpu.yml` adds `gpus: all` to `tools` and sets
+`EMBED_DEVICE=cuda`; it is separate because `gpus: all` makes Docker refuse to
+create the container where the NVIDIA runtime is absent, and `tools` is also how
+the tests run on a CPU-only host. An image that cannot see the card fails at load
+time instead of encoding for an hour on the CPU.
 
 The Compose files own `EMBED_DEVICE` for Docker runs: `tools` pins `cpu`, the
-overlay pins `cuda`, and `api`/`watch` pin `cpu` in their build args. `.env`'s
-`EMBED_DEVICE` is therefore for host runs only — it is also exported into the
-containers' environment by `env_file`, which is why the build args pin
-`CUDA_TAG` instead of inheriting it. One consequence: a `cu126` `tools` image
+overlay pins `cuda`, and `api`/`watch` pin `CUDA_TAG: cpu` in their build args.
+`.env`'s `EMBED_DEVICE` is therefore for host runs only — it is also exported
+into the containers' environment by `env_file`. `env_file` exports every `.env`
+key, so a local `CUDA_TAG=cu126` would otherwise build the serving image with
+2.5 GB of unusable CUDA wheels, which is why the build args pin `CUDA_TAG`
+instead of inheriting it. One consequence: a `cu126` `tools` image
 built without the overlay encodes on the CPU, because `tools` still says `cpu`.
 
 ## API at a glance
@@ -398,7 +407,7 @@ built without the overlay encodes on the CPU, because `tools` still says `cpu`.
 |---|---|
 | `GET /api/v1/journals` | JSON:API semantic search over the indexed papers, with optional AI summary |
 | `GET /health` | Liveness only: process is up, version and uptime. No database work |
-| `GET /ready` | Readiness: collection open, non-empty, cosine, model matched; `503` with `problems` otherwise |
+| `GET /ready` | Readiness: see [docs/API.md](docs/API.md#get-ready) |
 
 Full contract — every field, every status, every error, and the
 distance-vs-similarity rule that trips everyone up — is in
@@ -469,9 +478,8 @@ hang:
   null, alongside known counters such as `kept` and `dropped`. Resume lines
   use the same fields and include `reused`.
 - **Stage timing and outcomes.** Each `stage complete` line reports its own
-  `duration_s`; the final `ingest complete` line reports `run_duration_s`
-  separately, plus `stage_durations_s`. Successful runs persist both to
-  `data/history.json`. A failed OAI sync reports the scanned/kept counts and
+  `duration_s`; the final line is `ingest complete | run_duration_s=…` (plus `stage_durations_s`) or, on failure, `INGEST FAILED | stage=…, error="<Type>: <msg>"`. Successful runs persist both timings to
+  `data/temp/history.json`. A failed OAI sync reports the scanned/kept counts and
   dropped reasons, including the record that blocked the checkpoint, without
   advancing that checkpoint.
 - **Log shape.** Both formatters use the same structured event. Timestamps
@@ -480,7 +488,7 @@ hang:
   conversion, and the offset keeps the instant unambiguous elsewhere. The text
   frame separates the date, time, and offset for scanning
   (`YYYY-MM-DD HH:MM:SS.mmm +07:00`); JSON keeps strict ISO-8601 so collectors
-  parse one shape. `data/history.json` stays UTC on purpose: it is a machine
+  parse one shape. `data/temp/history.json` stays UTC on purpose: it is a machine
   record, not a display. Text output keeps a compact
   frame, phrase, and key/value data; nested values are flattened with
   dot-separated names:
@@ -493,26 +501,28 @@ hang:
   `dropped.deleted=2`; JSON keeps the same nested structure and native types.
   Unknown non-JSON values fail explicitly rather than being silently stringified.
   Set `LOG_FORMAT=json` when a collector is reading the logs.
-- **Event identity.** Every application log call supplies an explicit event token from the closed `EVENT_NAMES` registry in `common/log.py`. Event identity is defined by that token, not by the logger name, function name, or rendered message. Records without an event use `external_log`. An unrecognized token is retained as `invalid_event` data, emitted under `external_log`, and accompanied by a warning rather than causing the record to be dropped.
-- **Ingestion run correlation.** Each ingestion execution gets a unique `run_id`, and every log record emitted in that execution carries the same value. Text traceback continuation lines repeat the identifier, so a run's full output can be isolated with one search. The active run marker and successful entry in `data/history.json` persist the identifier. When a later execution detects that the preceding run ended before completion, its warning includes the earlier identifier as `previous_run_id`. Each new execution gets a different ID. API `request_id` remains scoped to an individual request and is independent of the ingestion run ID.
+- **Event identity.** Every application log call supplies an explicit event token from the closed `EVENT_NAMES` registry (75 event tokens) in `common/log.py`. Event identity is defined by that token, not by the logger name, function name, or rendered message. Records without an event use `external_log`. An unrecognized token is retained as `invalid_event` data, emitted under `external_log`, and accompanied by a warning rather than causing the record to be dropped.
+- **Ingestion run correlation.** Each ingestion execution gets a unique `run_id`, and every log record emitted in that execution carries the same value. Text traceback continuation lines repeat the identifier, so a run's full output can be isolated with one search. The active run marker and successful entry in `data/temp/history.json` persist the identifier. When a later execution detects that the preceding run ended before completion, its warning includes the earlier identifier as `previous_run_id`. Each new execution gets a different ID. API `request_id` remains scoped to an individual request and is independent of the ingestion run ID.
 - **Structured event data.** Put event-specific values in `extra_data`, not only in the human-readable message. JSON output stores these values under the `data` object; text output renders them as key/value pairs and flattens nested objects with dot-separated names. Numbers and booleans remain typed values in JSON, and strings use JSON escaping in text output.
-- **One writer.** `ingest.py` takes the `flock` through `locking.ingest_lock` on `data/temp/.ingest.lock`; a second
-  run exits immediately with `another ingest is already running (pid …)`
-  instead of interleaving a delete with the other run's inserts.
+- **One writer.** `ingestion/cli/main.py` takes the `flock` through `locking.ingest_lock` on `data/temp/.ingest.lock`; a second
+  run exits immediately with code 2 and `another ingest is already running (pid …)`
+  instead of interleaving a delete with the other run's inserts. Never bypass it by
+  deleting the lock while a run is live.
 - **Resumable stages.** Both long stages keep their progress under `data/temp/`
   and pick it up on the next run: the harvest journals every accepted record and
   stores its page cursor, the index build caches finished embedding chunks and
   skips rows already in the collection. `--harvest` therefore tops up to
   `--target` rather than starting over, and `--fresh` is the only way to discard
   that state. A `--fresh` run that drops a non-empty harvest journal logs
-  `harvest journal discarded | records=<n>`, so the discarded count is visible.
+  `harvest artifact discarded` (event `harvest_artifact_discarded`, fields
+  `scanned=<n>`, `dropped_total=<n>`), so the discarded count is visible.
   A resume is refused when the corpus fingerprint or model changes. The
   fingerprint covers the ordered stable record IDs and their content/metadata
   hashes, so a partial build cannot mix stale rows or metadata with new vectors.
   Successful `--upsert` runs refresh the full-corpus hash too, so a subsequent
   `--index` can recognize the updated corpus without re-embedding every record.
 - **Persisted outcome.** Every *successful* run appends one entry to
-  `data/history.json` (append-only JSONL, one line per run) with status, stage,
+  `data/temp/history.json` (append-only JSONL, one line per run) with status, stage,
   timings, counts, skipped records, `documents_added`, and `resume_from`.
   `documents_added` is how many rows that run inserted into the collection
   (`documents_indexed` is the resulting size), so an incremental append is
@@ -525,12 +535,9 @@ hang:
   included in the JSON body of an unexpected `500`.
 - **Configuration dump.** Startup logs the model, collection, threshold, log
   level, and LLM budget once, so a wrong `.env` is visible without guessing.
-- **`watch` service.** Sits next to `aisen-api` and polls `/ready` every 30 s.
-  It reports API health transitions and separately watches `oai_sync_failure`;
-  a malformed OAI record blocks the sync checkpoint and triggers one webhook
-  alert per distinct unresolved failure. A later successful sync clears the
-  marker and sends a recovery notification. Set `ALERT_WEBHOOK_URL` to receive
-  these alerts through Discord or a compatible webhook.
+- **`watch` service.** Sits next to `aisen-api`; the poller and alerts are in
+  [docs/OPERATIONS.md](docs/OPERATIONS.md#monitoring). Malformed-OAI-sync
+  detail: [docs/DATA.md](docs/DATA.md#blocked-incremental-syncs).
 - **Bounded logs.** Both services use the `json-file` driver with `max-size: 10m`
   and `max-file: 3`, so logs cannot fill the disk.
 
@@ -628,16 +635,26 @@ HEALTH_START_PERIOD=120s
 
 ### Invariants — `Settings.validate()` rejects these at startup
 
-- `THRESHOLD_MIN < THRESHOLD_DEFAULT < THRESHOLD_MAX`
-- `SUMMARY_TOP_K <= SEARCH_N_RESULTS`
-- `INSERT_BATCH_SIZE <= 5461` (ChromaDB's batch cap)
+- `0 <= THRESHOLD_MIN < THRESHOLD_MAX <= 1` and
+  `THRESHOLD_MIN < THRESHOLD_DEFAULT < THRESHOLD_MAX`
+- `SEARCH_N_RESULTS >= 1`
+- `SUMMARY_TOP_K >= 1` and `<= SEARCH_N_RESULTS`
+- `LLM_TIMEOUT_SECONDS > 0`
+- `LOG_LEVEL` is one of `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`
+- `LOG_FORMAT` is `text` or `json`
 - `EMBED_DEVICE` is one of `auto`, `cpu`, `cuda`
+- `PROGRESS_INTERVAL_SECONDS >= 1`
+- `EMBED_CHUNK_SIZE >= 1`
+- `1 <= INSERT_BATCH_SIZE <= 5461` (ChromaDB's batch cap)
+- `EMBED_BATCH_SIZE >= 1`
+- `INGEST_TARGET >= 1`
+- `OAI_REQUEST_TIMEOUT_SECONDS >= 1`
+- `MIN_DESCRIPTION_CHARS >= 0`
+- `TEMP_DIR` is non-empty
 - `TZ`, when set, is an IANA zone name (`Asia/Jakarta`); empty is allowed
 
-`THRESHOLD_DEFAULT` is **not** a sizing knob. It is measured on the full corpus
-(relevant 0.74–0.84, noise ≤ 0.559); lowering it on a small machine to "get more
-results" is the 0.53 bug that leaked food-adjacent noise. A smaller
-`SEARCH_N_RESULTS` can legitimately return fewer results — that is a valid
+`THRESHOLD_DEFAULT` is **not** a sizing knob — [Why default 0.60](#why-the-default-is-060).
+A smaller `SEARCH_N_RESULTS` can legitimately return fewer results — that is a valid
 answer, not a reason to loosen the threshold.
 
 ## Project structure
@@ -646,54 +663,26 @@ Modules are grouped by role. Imports are top-level (`from common.config import
 SETTINGS`), so every command runs from `backend/`.
 
 ```
-common/
-  config.py                every configurable value, read once from the environment
-  bookkeeping.py           run-bookkeeping filenames (history, marker, sync failure)
-  device.py                resolves EMBED_DEVICE into the concrete torch device
-  log.py                   text/json/file logging shared by the API and the ingester
-service/
-  main.py                  the service: lifespan, /api/v1/journals, /health, /ready
-  middleware.py            request-id middleware, security headers, 500 handler
-  openapi.py               custom OpenAPI document
-  bookkeeping.py           run history and blocked-sync marker read for the API
-  schemas.py, examples.py  response models and OpenAPI examples
-  jsonapi/                 JSON:API protocol: errors, media types, params, resources
-  search/                  ranking, Gemini summary (prompt/gemini/hints), rate limit, readiness
-  watch/                   /ready poller: probe, notify, loop
-ingestion/
-  cli/                     CLI: build_parser, main, and stage sequencing
-  harvest/                 OAI-PMH harvesting and resumable record checkpoints
-  normalize/               stage 2: text cleanup and keyword audit
-  filter/                  stage 3: version ladder, refine, verify, status
-  index/                   Chroma collection build, full rebuild and upsert
-  sync/                    incremental OAI-PMH update and deletion application
-  support/                 paths, settings, locking, durable writes
-  journal.py               harvest journal snapshot
-  reporting.py             timestamps, durations, and per-run history entry
-  seed_from_export.py      builds a collection from an exported records dump
-docker/
-  Dockerfile               CPU-only image, non-root user, INGEST arg for the tools image
-  docker-compose.yml       aisen-api, `watch` service, `tools` ingest profile, model cache
-  docker-entrypoint.sh     UID/writability guard, checked before the server starts
-  .dockerignore            keeps .env, data/, and caches out of the build context
-data/                      generated and git-ignored, except .gitkeep which keeps
-                           the directory itself tracked (Docker would create a
-                           missing bind-mount source as root)
-tests/                     test_app.py, test_device.py, test_ingest.py, test_log.py,
-                           test_settings.py, test_watch.py
-                           fake model and fake collection, so no download is needed
-docs/                      API.md, DATA.md, DEMO.md
-pyproject.toml             pytest configuration (pythonpath, testpaths). No
-                           [build-system] on purpose: nothing is packaged or
-                           installed — the image binds the sources — so an
-                           install step would misrepresent the deployment
-.env.example               full configuration inventory
+common/          config.py, bookkeeping.py, device.py, log.py, model_window.py
+service/         main.py, middleware.py, openapi.py, bookkeeping.py, schemas.py,
+                 examples.py, jsonapi/, search/, watch/
+ingestion/       cli/, harvest/, normalize/, filter/, index/, sync/, support/,
+                 journal.py, reporting.py, seed_from_export.py
+docker/          Dockerfile, docker-compose.yml, docker-entrypoint.sh, .dockerignore
+data/            generated and git-ignored, except .gitkeep
+tests/           mirrors package tree — see [docs/TESTING.md](docs/TESTING.md#layout)
+docs/            API.md, DATA.md, OPERATIONS.md, ARCHITECTURE.md, TESTING.md,
+                 CONTRIBUTING.md, README.md
+pyproject.toml   pytest configuration (pythonpath, testpaths). No
+                 [build-system] on purpose: nothing is packaged or
+                 installed — the image binds the sources — so an
+                 install step would misrepresent the deployment
+.env.example     full configuration inventory
 ```
 
-Modules are grouped by role, and the grouping carries one rule: `service/`
-never imports `ingestion/`. The API does not need to harvest, and the ingester
-reuses `service.ranking.rank_results` rather than the reverse, so the dependency
-only ever points one way.
+Per-module map: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#package-map).
+
+The import rule and one cross edge in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#dependency-rule).
 
 Compose lives in `docker/`, so its paths are relative to that directory and the
 file has to be named when running a command:
@@ -707,7 +696,7 @@ docker compose -f docker/docker-compose.yml --env-file .env --profile tools run 
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `RuntimeError: ChromaDB collection 'undip_research_search' was not found` | Database missing, or uvicorn started from the wrong directory | Build the DB ([docs/DATA.md](docs/DATA.md)) and run from `backend/` |
+| `RuntimeError: ChromaDB collection 'undip_eprints2' was not found` | Database missing, or uvicorn started from the wrong directory | Build the DB ([docs/DATA.md](docs/DATA.md)) and run from `backend/` |
 | Startup hangs at "Waiting for application startup" with no further output | The repo sits on a network path (`\\wsl.localhost\...`, a share); SQLite blocks on it | Run uvicorn inside WSL, or copy the repo and the DB to a local disk |
 | Startup takes minutes | First-time embedding-model download (~470 MB) | Wait once; the HuggingFace cache (or `model_cache` volume) is reused |
 | `/ready` shows `"documents": 0` | Empty collection | Run `python -m ingestion --all` |
@@ -731,16 +720,21 @@ docker compose -f docker/docker-compose.yml --env-file .env --profile tools run 
   records in OAI order, so a default ingest is an early-page sample rather than a
   random one. The measured 0.60 assumes the full ~47,993-record corpus; a small
   ingest shifts both bands down and needs re-measuring.
-- **Truncated abstracts.** The embedding model truncates at 128 tokens, so
-  stored vectors effectively represent the title plus the opening of the
-  abstract.
-- **Top 100 only.** The service always fetches 100 candidates and filters them in
-  Python; there is no pagination or `offset`.
+- **Truncated abstracts.** The embedding model truncates at 128 tokens —
+  [docs/DATA.md](docs/DATA.md#stage-4--embed-and-index).
+- **Top 100 only.** The service always fetches `SEARCH_N_RESULTS` (default 100)
+  candidates and filters them in Python. `page[size]`/`page[number]` page that
+  capped set: there is no `offset` and no way to page past the 100th match. See
+  [docs/API.md](docs/API.md#pagination-and-metapagetotal).
 - **Threshold measured on one corpus.** `0.60` separates relevant from off-topic
   on the full 47,993-record collection; re-measure on a different corpus. See
   [Why the default is 0.60](#why-the-default-is-060).
-- **No authentication or rate limiting.** Anyone who can reach the port can spend
-  Gemini quota.
+- **No authentication; rate limits are per client IP in-process.** Search is
+  capped at `RATE_LIMIT_PER_MINUTE` (default 60/min; over-limit is `429 rate_limited`
+  with `Retry-After`), and summaries at `RATE_LIMIT_LLM_PER_MINUTE` (default
+  10/min; over-limit returns `list_only` with `summary_error`). Limits reset when
+  the process restarts, and anyone who can reach the port can spend Gemini quota
+  up to the budget. See [docs/API.md](docs/API.md#limits-and-timing).
 - **Ofelia scheduling is opt-in and not yet runtime-verified.** The Compose
   service has a daily `--sync` job, but it must be explicitly started with the
   `scheduled` profile after the baseline and a successful manual sync are verified.
@@ -750,7 +744,7 @@ docker compose -f docker/docker-compose.yml --env-file .env --profile tools run 
 - **One-time stable-ID migration.** An older positional-ID Chroma collection
   must be rebuilt with `--index` before `--upsert` or `--sync` can update it.
 - **One process, one worker.** The model is loaded once per process.
-- **No CI, linter, or lockfile.** Dependencies are range-pinned only.
+- **No linter or lockfile.** Dependencies are range-pinned only; the CI command and the test-only toolchain are in [docs/TESTING.md](docs/TESTING.md#running-suite).
 
 ## Data source and credits
 
