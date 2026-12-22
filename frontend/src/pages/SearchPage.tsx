@@ -1,6 +1,4 @@
-import { RefreshCw, Search } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
-import { CalendarDays, Search, SlidersHorizontal } from "lucide-react";
+import { CalendarDays, RefreshCw, Search, SlidersHorizontal } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useSearchParams } from "react-router";
 
@@ -86,8 +84,7 @@ function SearchPageContent() {
 
   useEntranceAnimation(pageRef);
 
-  const { state, refetch } = useSearchDocuments(query, debouncedRelevance);
-  const { state } = useSearchDocuments(query, relevance);
+  const { state, refetch } = useSearchDocuments(query, relevance);
   const loading = state.status === "loading";
   const apiError = state.status === "error" ? state.error : null;
   const error = apiError?.message ?? null;

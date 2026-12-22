@@ -226,6 +226,8 @@
 .error-notice-retry svg {
   width: 14px;
   height: 14px;
+}
+
 .empty-state-details {
   max-width: 34rem;
   margin: 14px auto 0;
