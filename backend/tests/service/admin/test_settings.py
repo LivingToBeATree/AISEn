@@ -153,6 +153,26 @@ def test_invalid_values_do_not_persist(admin_client):
     assert overrides.load() == {}
 
 
+def test_invalid_numbers_are_not_silently_truncated(admin_client):
+    for key, value in [
+        ("SEARCH_N_RESULTS", 10.5),
+        ("LLM_TIMEOUT_SECONDS", "nan"),
+        ("LLM_TIMEOUT_SECONDS", "inf"),
+    ]:
+        r = _put(admin_client, key, value)
+        assert r.status_code == 422, (key, value, r.text)
+    assert overrides.load() == {}
+
+
+def test_override_file_is_owner_only_on_posix(admin_client):
+    import os
+
+    assert _put(admin_client, "THRESHOLD_DEFAULT", 0.45).status_code == 200
+    path = overrides.overrides_path()
+    if hasattr(os, "getuid"):
+        assert os.stat(path).st_mode & 0o077 == 0
+
+
 def test_unknown_key_and_auth_required(admin_client):
     assert _put(admin_client, "TIDAK_ADA", 1).status_code == 404
     admin_client.post("/api/v1/admin/logout")

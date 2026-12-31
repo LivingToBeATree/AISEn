@@ -65,6 +65,13 @@ def save(changes: dict[str, str]) -> dict[str, str]:
         tmp.write_text(
             json.dumps(current, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
+        # Overrides can contain GEMINI_API_KEY / ALERT_WEBHOOK_URL in plaintext
+        # so bootstrap can feed them to os.environ on restart; keep the file
+        # owner-only on POSIX (no-op on Windows).
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
         os.replace(tmp, path)
         return current
 

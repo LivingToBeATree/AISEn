@@ -533,7 +533,7 @@ All settings routes require the admin session cookie.
 
 - Risk levels and apply modes: `safe_live` → **Aman langsung**; `restart_required` → **Butuh restart**; `rebuild_index` → **Butuh rebuild index**; `destructive` → **Berat / merusak** (jobs only, never a `PUT /settings`).
 - Secrets (`GEMINI_API_KEY`, `ALERT_WEBHOOK_URL`) are **never** returned: `/settings` reports only `configured: true/false` and omits `value`. Setting or clearing them happens through `PUT` with the secret in the request body, which is never logged.
-- `source` is `override`, `env`, or `default`; `override` values live in git-ignored `data/admin/overrides.json` (inside the shared `../data` mount), with `.env` as the baseline.
+- `source` is `override`, `env`, or `default`; `override` values live in git-ignored `data/admin/overrides.json` (inside the shared `../data` mount, `0600` on POSIX because secrets are stored there in plaintext for restart bootstrap), with `.env` as the baseline.
 - `PUT /settings` accepts `{"key": "...", "value": ...}` for `safe_live` settings and applies them to the running API immediately (`threshold_*`, `rate_limit_*`, `SEARCH_N_RESULTS`, `SUMMARY_TOP_K`, `SUMMARY_ENABLED`, `LLM_TIMEOUT_SECONDS`). Other risk levels return `409 apply_mode_not_allowed` with the guidance for that setting. `{"key": "...", "reset": true}` removes an override so the value falls back to `.env` / default.
 - Invalid values (type, bounds, choices, or cross-field rules like `THRESHOLD_DEFAULT` between min/max and `SUMMARY_TOP_K <= SEARCH_N_RESULTS`) return `422` without writing anything. Unknown keys return `404 unknown_setting`.
 - `SUMMARY_ENABLED=0` disables Gemini calls and returns `list_only` with `summary_error: "Ringkasan AI dinonaktifkan oleh admin."`.

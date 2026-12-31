@@ -34,7 +34,18 @@ def coerce_value(spec: SettingSpec, value: Any) -> str:
         if isinstance(value, bool):
             raise SettingsValidationError(f"{spec.key} harus berupa angka.")
         try:
-            number = int(value) if spec.type == "int" else float(value)
+            if spec.type == "int":
+                if isinstance(value, float) and not math.isfinite(value):
+                    raise SettingsValidationError(
+                        f"{spec.key} tidak boleh NaN atau tak hingga."
+                    )
+                number = int(value)
+                # int("10.5") raises, but int(10.5) silently truncates; reject
+                # fractional numbers instead of storing a different value.
+                if isinstance(value, (int, float)) and number != value:
+                    raise SettingsValidationError(f"{spec.key} harus berupa bilangan bulat.")
+            else:
+                number = float(value)
         except (TypeError, ValueError):
             raise SettingsValidationError(f"{spec.key} harus berupa angka.") from None
         if isinstance(number, float) and not math.isfinite(number):
