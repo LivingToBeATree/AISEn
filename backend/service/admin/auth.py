@@ -66,18 +66,29 @@ def hash_password(password: str, salt: bytes | None = None) -> str:
     return f"scrypt${salt.hex()}${derived.hex()}"
 
 
-def verify_password(password: str, stored: str) -> bool:
-    """Constant-time verification of a `hash_password` string."""
+def _parse_hash(stored: str | None) -> tuple[bytes, bytes] | None:
+    """Parse a `scrypt$<salt_hex>$<hash_hex>` string, or None if malformed."""
+    if not stored:
+        return None
     try:
         scheme, salt_hex, hash_hex = stored.strip().split("$")
         if scheme != "scrypt":
-            return False
+            return None
         salt = bytes.fromhex(salt_hex)
         expected = bytes.fromhex(hash_hex)
         if len(salt) != 16 or len(expected) != _SCRYPT_DKLEN:
-            return False
+            return None
     except (ValueError, AttributeError):
+        return None
+    return salt, expected
+
+
+def verify_password(password: str, stored: str) -> bool:
+    """Constant-time verification of a `hash_password` string."""
+    parsed = _parse_hash(stored)
+    if parsed is None:
         return False
+    salt, expected = parsed
     derived = hashlib.scrypt(
         password.encode("utf-8"),
         salt=salt,
@@ -90,8 +101,14 @@ def verify_password(password: str, stored: str) -> bool:
 
 
 def admin_configured() -> bool:
-    """Whether both username and password hash are present in the environment."""
-    return bool(os.getenv("ADMIN_USERNAME") and os.getenv("ADMIN_PASSWORD_HASH"))
+    """Whether the username and a well-formed scrypt hash are configured.
+
+    A malformed `ADMIN_PASSWORD_HASH` fails closed as `503 admin_not_configured`
+    instead of letting every login return a misleading `invalid_credentials`.
+    """
+    return bool(
+        os.getenv("ADMIN_USERNAME") and _parse_hash(os.getenv("ADMIN_PASSWORD_HASH"))
+    )
 
 
 def authenticate(username: str, password: str) -> bool:
@@ -154,7 +171,8 @@ def check_origin(request: Request) -> None:
 
     `SameSite=Strict` already keeps the cookie off cross-site requests; this is
     the second check for the local dev server, where the UI and API are on
-    different ports of the same site.
+    different ports of the same site. Behind a TLS proxy, list the public admin
+    origin in `CORS_ALLOW_ORIGINS`; `X-Forwarded-Host` is not trusted here.
     """
     if request.method not in _UNSAFE_METHODS:
         return
@@ -193,11 +211,24 @@ def require_admin(request: Request) -> str:
     return username
 
 
-def set_session_cookie(response: JSONResponse, request: Request, token: str) -> None:
-    """Attach the session cookie; `Secure` on HTTPS or when explicitly forced."""
-    forced_secure = os.getenv("ADMIN_COOKIE_SECURE", "").strip().lower() in {
+def _cookie_secure(request: Request) -> bool:
+    """Whether the session cookie must carry `Secure`.
+
+    Behind a TLS-terminating reverse proxy uvicorn sees HTTP, so also honour
+    `X-Forwarded-Proto: https` and `ADMIN_COOKIE_SECURE=1`. `X-Forwarded-Host`
+    is deliberately *not* trusted by `check_origin`: it is client-spoofable
+    unless a trusted proxy overwrites it, and `CORS_ALLOW_ORIGINS` is the
+    explicit allowlist for a public admin origin.
+    """
+    forced = os.getenv("ADMIN_COOKIE_SECURE", "").strip().lower() in {
         "1", "true", "yes",
     }
+    forwarded = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    return forced or request.url.scheme == "https" or forwarded == "https"
+
+
+def set_session_cookie(response: JSONResponse, request: Request, token: str) -> None:
+    """Attach the session cookie; `Secure` on HTTPS or when explicitly forced."""
     response.set_cookie(
         SESSION_COOKIE,
         token,
@@ -205,7 +236,7 @@ def set_session_cookie(response: JSONResponse, request: Request, token: str) -> 
         path="/",
         httponly=True,
         samesite="strict",
-        secure=request.url.scheme == "https" or forced_secure,
+        secure=_cookie_secure(request),
     )
 
 
@@ -215,9 +246,7 @@ def clear_session_cookie(response: JSONResponse, request: Request) -> None:
         path="/",
         httponly=True,
         samesite="strict",
-        secure=request.url.scheme == "https"
-        or os.getenv("ADMIN_COOKIE_SECURE", "").strip().lower()
-        in {"1", "true", "yes"},
+        secure=_cookie_secure(request),
     )
 
 

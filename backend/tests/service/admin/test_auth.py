@@ -106,3 +106,56 @@ def test_foreign_origin_is_rejected(client):
     )
     assert r.status_code == 403
     assert r.json()["errors"][0]["code"] == "origin_not_allowed"
+
+    # A spoofable X-Forwarded-Host must never widen the Origin allowlist.
+    r = client.post(
+        "/api/v1/admin/login",
+        json={"username": "admin", "password": "rahasia-kuat"},
+        headers={
+            "Origin": "https://evil.example",
+            "X-Forwarded-Host": "evil.example",
+            "X-Forwarded-Proto": "https",
+        },
+    )
+    assert r.status_code == 403
+
+
+def test_malformed_password_hash_fails_closed(monkeypatch):
+    monkeypatch.setenv("ADMIN_USERNAME", "admin")
+    monkeypatch.setenv("ADMIN_PASSWORD_HASH", "not-a-scrypt-hash")
+    from service.main import app
+
+    client = TestClient(app)
+    assert client.post(
+        "/api/v1/admin/login",
+        json={"username": "admin", "password": "rahasia-kuat"},
+    ).status_code == 503
+    assert client.get("/api/v1/admin/me").status_code == 503
+
+
+def test_cookie_secure_behind_tls_proxy(client, monkeypatch):
+    r = client.post(
+        "/api/v1/admin/login",
+        json={"username": "admin", "password": "rahasia-kuat"},
+        headers={"X-Forwarded-Proto": "https"},
+    )
+    assert r.status_code == 200
+    assert "Secure" in r.headers["set-cookie"]
+
+    monkeypatch.setenv("ADMIN_COOKIE_SECURE", "1")
+    r = client.post(
+        "/api/v1/admin/login",
+        json={"username": "admin", "password": "rahasia-kuat"},
+    )
+    assert r.status_code == 200
+    assert "Secure" in r.headers["set-cookie"]
+
+
+def test_expired_session_is_pruned_on_lookup(client, monkeypatch):
+    monkeypatch.setattr(auth, "SESSION_TTL_SECONDS", -1)
+    r = client.post(
+        "/api/v1/admin/login",
+        json={"username": "admin", "password": "rahasia-kuat"},
+    )
+    assert r.status_code == 200
+    assert client.get("/api/v1/admin/me").status_code == 401

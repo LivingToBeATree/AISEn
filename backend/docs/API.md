@@ -512,6 +512,13 @@ variable is unset, every admin endpoint fails closed with `503`
   `allow_credentials`; wildcard `*` stays credential-free. For local dev, set
   `CORS_ALLOW_ORIGINS=http://localhost:5173` and call the API from the browser
   with `credentials: "include"`.
+- **Behind a TLS-terminating reverse proxy**: `Secure` is also set from
+  `X-Forwarded-Proto: https` (or `ADMIN_COOKIE_SECURE=1`). `X-Forwarded-Host`
+  is deliberately not trusted by the `Origin` check, so list the public admin
+  origin in `CORS_ALLOW_ORIGINS`. A malformed `ADMIN_PASSWORD_HASH` fails closed
+  as `503 admin_not_configured`. Note that the login rate limit is per client IP
+  as seen by uvicorn — if every request arrives from one proxy IP, all admins
+  share that 8/min budget.
 
 ---
 
