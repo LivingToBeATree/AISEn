@@ -23,6 +23,7 @@
 
 .ai-summary-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 14px;
   margin-bottom: 22px;
@@ -76,11 +77,18 @@
   font-size: 12px;
 }
 
+.ai-summary-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
 .ai-summary-copy {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  margin-left: auto;
   padding: 7px 10px;
   border: 1px solid var(--outline-variant);
   border-radius: 8px;
@@ -95,7 +103,7 @@
     color 150ms ease;
 }
 
-.ai-summary-copy:hover {
+.ai-summary-copy:hover:not(:disabled) {
   border-color: var(--gold);
   color: var(--primary);
 }
@@ -103,6 +111,11 @@
 .ai-summary-copy:focus-visible {
   outline: 2px solid var(--gold);
   outline-offset: 2px;
+}
+
+.ai-summary-copy:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .ai-summary-copy svg {
