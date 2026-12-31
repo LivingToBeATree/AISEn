@@ -25,7 +25,7 @@ bootstrap.apply_overrides_to_env()
 
 from common import config
 from common.log import configure_logging
-from service.admin import jobs
+from service.admin import audit, jobs
 
 log = configure_logging("aisen.admin")
 
@@ -70,6 +70,9 @@ def _delete_data() -> None:
 def execute_job(record: dict) -> None:
     """Run one claimed job; raises on failure so the caller marks it `failed`."""
     action = record["action"]
+    audit.record(
+        "job_started", actor="worker", key=action, job_id=record["id"],
+    )
     log.info(
         "admin job started",
         extra={"event": "admin_job_started", "extra_data": {
@@ -108,20 +111,31 @@ def run_once() -> dict | None:
                 "error_type": type(exc).__name__,
             }},
         )
-        return jobs.update_job(
+        finished = jobs.update_job(
             record["id"], status="failed", error=str(exc),
             progress="Gagal.", finished_at=jobs._utc_now(),
         )
+        audit.record(
+            "job_finished", actor="worker", key=record["action"],
+            job_id=record["id"], outcome="failed", after="failed",
+            detail=str(exc),
+        )
+        return finished
     log.info(
         "admin job completed",
         extra={"event": "admin_job_completed", "extra_data": {
             "job_id": record["id"], "action": record["action"],
         }},
     )
-    return jobs.update_job(
+    finished = jobs.update_job(
         record["id"], status="succeeded", progress="Selesai.",
         finished_at=jobs._utc_now(),
     )
+    audit.record(
+        "job_finished", actor="worker", key=record["action"],
+        job_id=record["id"], outcome="success", after="succeeded",
+    )
+    return finished
 
 
 def _default_poll_seconds() -> float:
