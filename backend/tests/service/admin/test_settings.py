@@ -125,20 +125,21 @@ def test_rate_limit_edit_applies_live(admin_client):
 
 
 @pytest.mark.parametrize(
-    "key,value",
+    "key,value,requires",
     [
-        ("EMBED_DEVICE", "cpu"),
-        ("EMBEDDING_MODEL", "model/lain"),
-        ("GEMINI_API_KEY", "rahasia"),
+        ("EMBED_DEVICE", "cpu", "restart"),
+        ("EMBEDDING_MODEL", "model/lain", "rebuild_index"),
+        ("GEMINI_API_KEY", "rahasia", "restart"),
     ],
 )
-def test_non_live_risks_are_rejected_with_guidance(admin_client, key, value):
+def test_non_live_risks_are_saved_with_apply_guidance(admin_client, key, value, requires):
     r = _put(admin_client, key, value)
-    assert r.status_code == 409
-    error = r.json()["errors"][0]
-    assert error["code"] == "apply_mode_not_allowed"
-    assert "Butuh restart" in error["detail"] or "Butuh rebuild index" in error["detail"]
-    assert key not in overrides.load()
+    assert r.status_code == 200
+    body = r.json()
+    assert body["applied"] is False
+    assert body["requires"] == requires
+    assert body["guidance"]
+    assert overrides.load()[key] == value
 
 
 def test_invalid_values_do_not_persist(admin_client):

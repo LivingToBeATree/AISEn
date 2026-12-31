@@ -20,6 +20,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
+# Must precede every `common.config` import so restart/rebuild overrides saved
+# from the admin dashboard are already in os.environ when SETTINGS is built.
+from service.admin.bootstrap import apply_overrides_to_env
+
+apply_overrides_to_env()
+
 from common.config import SETTINGS
 from common.model_loader import load_embedding_model
 
