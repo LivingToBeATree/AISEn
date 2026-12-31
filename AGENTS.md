@@ -94,4 +94,4 @@ because there is no root `package.json`, and fail from the UNC path
 - Commit `frontend/package-lock.json`. Never commit `frontend/node_modules/` or
   `frontend/dist/`; both are git-ignored.
 - Keep each service self-contained in its own directory. Root-level files are for
-  cross-service concerns only (this file, `README.md`).
+  cross-service concerns only (this file, `README.md`, `CONTRIBUTING.md`).

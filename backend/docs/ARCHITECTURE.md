@@ -111,7 +111,7 @@ Three shapes are written on one side and read on another. Neither side is comple
 The closed `EVENT_NAMES` registry, its token count, and the event-identity and
 `run_id` correlation contracts: [backend/README.md](../README.md#observability).
 Adding an event token and the guard test that keeps literals registered:
-[CONTRIBUTING.md](CONTRIBUTING.md#adding-a-pipeline-stage).
+[root CONTRIBUTING.md](../../CONTRIBUTING.md#adding-a-pipeline-stage).
 
 ## Test layout
 

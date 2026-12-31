@@ -682,7 +682,8 @@ docker/          Dockerfile, docker-compose.yml, docker-entrypoint.sh, .dockerig
 data/            generated and git-ignored, except .gitkeep
 tests/           mirrors package tree — see [docs/TESTING.md](docs/TESTING.md#layout)
 docs/            API.md, DATA.md, OPERATIONS.md, ARCHITECTURE.md, TESTING.md,
-                 CONTRIBUTING.md, README.md
+                 README.md
+../CONTRIBUTING.md  root guide: repo orientation and backend change sequence
 pyproject.toml   pytest configuration (pythonpath, testpaths). No
                  [build-system] on purpose: nothing is packaged or
                  installed — the image binds the sources — so an

@@ -126,6 +126,7 @@ or without Docker; contract: [`backend/docs/DATA.md`](backend/docs/DATA.md).
 
 | Document | Covers |
 |---|---|
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | repo orientation, how to change backend code, commits and checks |
 | [`backend/README.md`](backend/README.md) | configuration, threshold rationale, GPU, known limitations |
 | [`backend/docs/API.md`](backend/docs/API.md) | request/response contract, statuses, errors, limits |
 | [`backend/docs/DATA.md`](backend/docs/DATA.md) | Harvest via OAI-PMH 2.0, four stages, metadata contract |
