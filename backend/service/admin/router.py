@@ -212,18 +212,26 @@ async def put_setting(
                 str(exc), {"pointer": "/value"}, request_id,
             )
 
-    # Validate cross-field rules (threshold order, SUMMARY_TOP_K <= SEARCH_N_RESULTS)
-    # before writing anything to disk.
-    if spec.field is not None and not body.reset:
+    # Preflight the full candidate configuration before writing anything:
+    # combined overrides can conflict even when each edit is individually valid,
+    # and a bad TZ / device / window would make the next API start fail.
+    if not body.reset:
         candidate_env = dict(os.environ)
         candidate_env.update(overrides.load())
         candidate_env[spec.key] = coerced
         try:
             Settings.from_env(candidate_env)
         except ValueError as exc:
+            restart_key = spec.risk != "safe_live"
             return error_response(
-                422, "invalid_configuration", "Unprocessable Entity",
-                str(exc), {"pointer": "/value"}, request_id,
+                422,
+                "restart_preflight_failed" if restart_key else "invalid_configuration",
+                "Unprocessable Entity",
+                f"Perubahan ini akan membuat API gagal saat restart: {exc}"
+                if restart_key
+                else str(exc),
+                {"pointer": "/value"},
+                request_id,
             )
 
     before = "<redacted>" if spec.secret else _current_value(spec)

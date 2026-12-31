@@ -103,6 +103,35 @@ def test_status_clean_collection_has_no_mismatch(admin_client):
     assert status["requires_rebuild"] is False
 
 
+def test_restart_preflight_rejects_settings_that_would_break_startup(admin_client):
+    # TZ has no catalog choices, but Settings.from_env validates IANA zones.
+    r = admin_client.put(
+        "/api/v1/admin/settings", json={"key": "TZ", "value": "Bukan/Zona"}
+    )
+    assert r.status_code == 422
+    assert r.json()["errors"][0]["code"] == "restart_preflight_failed"
+    assert "restart" in r.json()["errors"][0]["detail"].lower()
+    assert "TZ" not in overrides.load()
+
+    assert admin_client.put(
+        "/api/v1/admin/settings", json={"key": "TZ", "value": "Asia/Jakarta"}
+    ).status_code == 200
+    assert overrides.load()["TZ"] == "Asia/Jakarta"
+
+
+def test_status_survives_missing_or_broken_collection(admin_client):
+    assert admin_client.get("/api/v1/admin/status").json()["index_mismatch"] is None
+
+    class _Broken:
+        @property
+        def metadata(self):
+            raise RuntimeError("collection not open")
+
+    r = admin_client.get("/api/v1/admin/status")
+    assert r.status_code == 200
+    assert r.json()["index_mismatch"] is None
+
+
 def test_bootstrap_applies_overrides_to_environ(monkeypatch, tmp_path):
     temp = tmp_path / "temp"
     admin_dir = temp.parent / "admin"
