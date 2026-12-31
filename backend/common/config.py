@@ -28,6 +28,7 @@ DEFAULT_DB_PATH = "./data/vector_db"
 DEFAULT_COLLECTION = "undip_eprints2"
 DEFAULT_N_RESULTS = 100
 DEFAULT_SUMMARY_TOP_K = 5
+DEFAULT_SUMMARY_ENABLED = True
 DEFAULT_LLM_TIMEOUT_SECONDS = 15.0
 DEFAULT_LOG_LEVEL = "INFO"
 DEFAULT_LOG_FORMAT = "text"
@@ -100,6 +101,19 @@ def _number(env: Mapping[str, str], name: str, default, cast):
         ) from None
 
 
+def _bool(env: Mapping[str, str], name: str, default: bool) -> bool:
+    """Read a boolean; an empty or unknown value raises instead of guessing."""
+    raw = env.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    lowered = raw.strip().lower()
+    if lowered in {"1", "true", "yes", "on"}:
+        return True
+    if lowered in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"{name}={raw!r} is not a boolean.")
+
+
 def _csv(env: Mapping[str, str], name: str, default: tuple[str, ...]) -> tuple[str, ...]:
     """Read a comma-separated list; an empty value keeps the default."""
     raw = env.get(name)
@@ -136,6 +150,7 @@ class Settings:
     collection_name: str = DEFAULT_COLLECTION
     n_results: int = DEFAULT_N_RESULTS
     summary_top_k: int = DEFAULT_SUMMARY_TOP_K
+    summary_enabled: bool = DEFAULT_SUMMARY_ENABLED
     llm_timeout_seconds: float = DEFAULT_LLM_TIMEOUT_SECONDS
     log_level: str = DEFAULT_LOG_LEVEL
     log_format: str = DEFAULT_LOG_FORMAT
@@ -262,6 +277,7 @@ class Settings:
             collection_name=_text(source, "CHROMA_COLLECTION", DEFAULT_COLLECTION),
             n_results=_number(source, "SEARCH_N_RESULTS", DEFAULT_N_RESULTS, int),
             summary_top_k=_number(source, "SUMMARY_TOP_K", DEFAULT_SUMMARY_TOP_K, int),
+            summary_enabled=_bool(source, "SUMMARY_ENABLED", DEFAULT_SUMMARY_ENABLED),
             llm_timeout_seconds=_number(
                 source, "LLM_TIMEOUT_SECONDS", DEFAULT_LLM_TIMEOUT_SECONDS, float
             ),

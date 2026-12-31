@@ -14,6 +14,7 @@ status, and error below matches `service/main.py` (app version `0.3.0`).
 - [`GET /health`](#get-health)
 - [`GET /ready`](#get-ready)
 - [Admin authentication](#admin-authentication)
+- [Admin settings and guidance](#admin-settings-and-guidance)
 - [Errors](#errors)
 - [CORS](#cors)
 - [Limits and timing](#limits-and-timing)
@@ -520,6 +521,24 @@ variable is unset, every admin endpoint fails closed with `503`
   as seen by uvicorn — if every request arrives from one proxy IP, all admins
   share that 8/min budget.
 
+### Admin settings and guidance
+
+All settings routes require the admin session cookie.
+
+| Endpoint | Method | Response |
+|---|---|---|
+| `/api/v1/admin/catalog` | `GET` | `{"risk_levels", "settings": [...], "actions": [...]}` — the single source of UI guidance; each entry has `key`, `label`, `description` (fungsi), `effect` (akibat), `risk`, `risk_label`, `type`, `choices`, `min`, `max`, `secret`, `runtime`. Actions also carry `confirm_phrase`. |
+| `/api/v1/admin/settings` | `GET` | `{"settings": {key: {"value"\|"configured", "source", "apply_mode"}}}` |
+| `/api/v1/admin/settings` | `PUT` | `{"status": "ok", "key", "value", "risk", "risk_label", "applied", "message"}` |
+
+- Risk levels and apply modes: `safe_live` → **Aman langsung**; `restart_required` → **Butuh restart**; `rebuild_index` → **Butuh rebuild index**; `destructive` → **Berat / merusak** (jobs only, never a `PUT /settings`).
+- Secrets (`GEMINI_API_KEY`, `ALERT_WEBHOOK_URL`) are **never** returned: `/settings` reports only `configured: true/false` and omits `value`. Setting or clearing them happens through `PUT` with the secret in the request body, which is never logged.
+- `source` is `override`, `env`, or `default`; `override` values live in git-ignored `data/admin/overrides.json` (inside the shared `../data` mount), with `.env` as the baseline.
+- `PUT /settings` accepts `{"key": "...", "value": ...}` for `safe_live` settings and applies them to the running API immediately (`threshold_*`, `rate_limit_*`, `SEARCH_N_RESULTS`, `SUMMARY_TOP_K`, `SUMMARY_ENABLED`, `LLM_TIMEOUT_SECONDS`). Other risk levels return `409 apply_mode_not_allowed` with the guidance for that setting. `{"key": "...", "reset": true}` removes an override so the value falls back to `.env` / default.
+- Invalid values (type, bounds, choices, or cross-field rules like `THRESHOLD_DEFAULT` between min/max and `SUMMARY_TOP_K <= SEARCH_N_RESULTS`) return `422` without writing anything. Unknown keys return `404 unknown_setting`.
+- `SUMMARY_ENABLED=0` disables Gemini calls and returns `list_only` with `summary_error: "Ringkasan AI dinonaktifkan oleh admin."`.
+- Every accepted change emits a structured `admin_setting_changed` log event with actor, key, before/after (secrets redacted), and `request_id`.
+
 ---
 
 ## Errors
@@ -604,6 +623,8 @@ Useful for frontend clients written against an earlier build.
 | Readiness | — | `/ready` returns `503` with `problems` when the index is empty, non-cosine, or built with a mismatched model |
 | Ingestion failures | recorded as a failed last run, which failed readiness | `INGEST FAILED` log line only; `history.json` gains an entry only for successful runs |
 | Admin endpoints | — | `/api/v1/admin/login`, `/me`, `/logout` with HttpOnly session cookie, gated by `ADMIN_USERNAME` / `ADMIN_PASSWORD_HASH` |
+| Admin settings | — | `GET /catalog`, `GET /settings`, `PUT /settings` with data-driven risk guidance and live `safe_live` overrides |
+| AI summary switch | always attempted when Gemini is configured | `SUMMARY_ENABLED` (default `1`) toggles summaries live from the admin dashboard |
 | Metadata handling | direct indexing, `KeyError` possible | missing fields become `""` |
 | LLM timeout | 20 s → 8 s | 15 s (measured: real calls run 1–7 s with a tail past 8 s) |
 | Default threshold | `0.5` (a guess) | `0.53`, then `0.60` once measured on the full 47,993-record corpus (noise ≤ 0.559, relevant phrases ≥ 0.74) |
