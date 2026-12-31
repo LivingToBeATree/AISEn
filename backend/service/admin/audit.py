@@ -21,15 +21,22 @@ from service.admin.overrides import admin_dir
 REDACTED = "<redacted>"
 _SENSITIVE_FIELDS = frozenset({
     "password",
+    "password_hash",
+    "admin_password_hash",
     "confirm_token",
     "token",
     "secret",
+    "secret_key",
+    "private_key",
+    "credential",
     "authorization",
     "cookie",
     "set_cookie",
     "api_key",
-    "GEMINI_API_KEY",
-    "ALERT_WEBHOOK_URL",
+    "apikey",
+    "x-api-key",
+    "gemini_api_key",
+    "alert_webhook_url",
 })
 _lock = threading.Lock()
 
@@ -48,8 +55,12 @@ def _secret_values() -> tuple[str, ...]:
 
     return tuple(
         value
-        for key in ("GEMINI_API_KEY", "ALERT_WEBHOOK_URL")
-        if (value := runtime_env(key))
+        for value in (
+            runtime_env("GEMINI_API_KEY"),
+            runtime_env("ALERT_WEBHOOK_URL"),
+            os.getenv("ADMIN_PASSWORD_HASH", ""),
+        )
+        if value
     )
 
 
@@ -111,8 +122,19 @@ def record(
     with _lock:
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as handle:
-            handle.write(line)
-            handle.flush()
+            # API and admin-worker are separate processes sharing ../data;
+            # flock keeps each JSON line intact on POSIX (Windows append mode
+            # serialises small writes via the CRT).
+            if os.name != "nt":
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                handle.write(line)
+                handle.flush()
+            finally:
+                if os.name != "nt":
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
         try:
             os.chmod(path, 0o600)
         except OSError:

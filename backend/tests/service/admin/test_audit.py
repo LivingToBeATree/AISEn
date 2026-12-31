@@ -173,6 +173,35 @@ def test_audit_is_append_only_and_skips_malformed_lines(admin_client):
     ) + 1  # the malformed line stays on disk, never rewritten
 
 
+def test_password_hash_is_scrubbed_from_detail(admin_client):
+    import os
+
+    stored_hash = os.environ["ADMIN_PASSWORD_HASH"]
+    audit.record("custom", actor="ops", detail=f"error: {stored_hash} bocor")
+    raw = audit.audit_path().read_text(encoding="utf-8")
+    assert stored_hash not in raw
+    assert "<redacted>" in raw
+    assert stored_hash not in json.dumps(
+        admin_client.get("/api/v1/admin/audit", params={"action": "custom"}).json()
+    )
+
+
+def test_concurrent_appends_keep_lines_intact(admin_client):
+    from concurrent.futures import ThreadPoolExecutor
+
+    def write(i):
+        audit.record("custom", actor="ops", detail=f"entry-{i}")
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(write, range(40)))
+    events = admin_client.get(
+        "/api/v1/admin/audit", params={"action": "custom", "limit": 500}
+    ).json()["events"]
+    assert len(events) == 40
+    assert {event["detail"] for event in events} == {f"entry-{i}" for i in range(40)}
+    assert len(_raw_lines()) == 41  # 40 custom entries + the fixture's login
+
+
 def test_audit_requires_admin_and_bounds_limit(admin_client):
     assert admin_client.get("/api/v1/admin/audit").status_code == 200
     assert admin_client.get("/api/v1/admin/audit?limit=0").status_code == 422
