@@ -124,6 +124,17 @@ def run_once() -> dict | None:
     )
 
 
+def _default_poll_seconds() -> float:
+    """Never let a bad `ADMIN_WORKER_POLL_SECONDS` put the worker in a crash loop."""
+    try:
+        value = float(os.getenv("ADMIN_WORKER_POLL_SECONDS", "2"))
+        if 0.2 <= value <= 3600 and value == value:  # finite, sane range
+            return value
+    except ValueError:
+        pass
+    return 2.0
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="AISEn admin job worker")
     parser.add_argument(
@@ -132,11 +143,19 @@ def main() -> None:
     )
     parser.add_argument(
         "--poll-seconds", type=float,
-        default=float(os.getenv("ADMIN_WORKER_POLL_SECONDS", "2")),
+        default=_default_poll_seconds(),
         help="seconds between queue polls",
     )
     args = parser.parse_args()
     bootstrap.apply_overrides_to_env()
+    recovered = jobs.recover_stale_jobs()
+    if recovered:
+        log.warning(
+            "admin stale jobs recovered",
+            extra={"event": "admin_stale_jobs_recovered", "extra_data": {
+                "job_ids": [item["id"] for item in recovered],
+            }},
+        )
     log.info(
         "admin worker ready",
         extra={"event": "admin_worker_ready", "extra_data": {"once": args.once}},

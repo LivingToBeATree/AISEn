@@ -67,15 +67,19 @@ def test_enqueue_status_and_get_job(admin_client):
 
 
 def test_single_job_at_a_time_reports_lock_holder(admin_client):
+    import os
+
     temp = Path(config.SETTINGS.temp_dir)
-    (temp / ".ingest.lock").write_text("pid 4242 started 2026-12-31T00:00:00+00:00", encoding="utf-8")
+    (temp / ".ingest.lock").write_text(
+        f"pid {os.getpid()} started 2026-12-31T00:00:00+00:00", encoding="utf-8"
+    )
     assert _post_job(admin_client).status_code == 202
 
     r = _post_job(admin_client)
     assert r.status_code == 409
     error = r.json()["errors"][0]
     assert error["code"] == "job_in_progress"
-    assert "pid 4242" in error["detail"]
+    assert f"pid {os.getpid()}" in error["detail"]
     assert len(jobs.list_jobs()) == 1
 
 
@@ -136,6 +140,64 @@ def test_delete_data_only_touches_sandboxed_paths(admin_client, monkeypatch, tmp
     assert not db.exists()
     assert not (temp / "harvested.jsonl").exists()
     assert (temp / ".ingest.lock").exists()
+
+
+def test_dead_lock_holder_is_not_reported(admin_client):
+    import os
+
+    temp = Path(config.SETTINGS.temp_dir)
+    dead_pid = 99999999
+    (temp / ".ingest.lock").write_text(f"pid {dead_pid} started 2026-01-01T00:00:00+00:00", encoding="utf-8")
+    assert jobs.lock_holder() is None
+    (temp / ".ingest.lock").write_text(f"pid {os.getpid()} started 2026-01-01T00:00:00+00:00", encoding="utf-8")
+    assert jobs.lock_holder() is not None
+
+
+def test_stale_running_job_is_recovered_on_worker_start(admin_client, monkeypatch):
+    import os
+
+    from ingestion.cli import main as cli_main
+
+    monkeypatch.setattr(cli_main, "main", lambda argv=None: 0)
+    assert _post_job(admin_client).status_code == 202
+    claimed = jobs.claim_next()
+    assert claimed["worker_pid"] == os.getpid()
+    assert jobs.recover_stale_jobs() == []  # our own process is alive
+
+    jobs.update_job(claimed["id"], worker_pid=99999999)
+    recovered = jobs.recover_stale_jobs()
+    assert len(recovered) == 1
+    assert recovered[0]["status"] == "failed"
+    assert "Worker berhenti" in recovered[0]["error"]
+    assert jobs.active_job() is None
+    assert _post_job(admin_client).status_code == 202
+    assert worker.run_once()["status"] == "succeeded"
+
+
+def test_claim_next_is_not_limited_by_recent_jobs_window(admin_client, monkeypatch):
+    import json
+
+    monkeypatch.setattr(jobs, "_utc_now", lambda: "2020-01-01T00:00:00+00:00")
+    directory = jobs.jobs_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    for i in range(205):
+        (directory / f"old-{i:03d}.json").write_text(
+            json.dumps({"id": f"old-{i:03d}", "status": "succeeded", "created_at": f"2020-01-01T00:{i // 60:02d}:{i % 60:02d}+00:00"}),
+            encoding="utf-8",
+        )
+    assert _post_job(admin_client).status_code == 202
+    record = jobs.claim_next()
+    assert record["action"] == "run_ingest"
+    assert record["status"] == "running"
+
+
+def test_invalid_poll_seconds_falls_back(monkeypatch):
+    monkeypatch.setenv("ADMIN_WORKER_POLL_SECONDS", "bukan-angka")
+    assert worker._default_poll_seconds() == 2.0
+    monkeypatch.setenv("ADMIN_WORKER_POLL_SECONDS", "nan")
+    assert worker._default_poll_seconds() == 2.0
+    monkeypatch.setenv("ADMIN_WORKER_POLL_SECONDS", "0.5")
+    assert worker._default_poll_seconds() == 0.5
 
 
 def test_jobs_require_admin_session(admin_client):

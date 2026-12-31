@@ -28,15 +28,54 @@ def jobs_dir() -> Path:
     return admin_dir() / "jobs"
 
 
+def _pid_alive(pid: int) -> bool:
+    """True only when a PID is confirmed alive or inaccessible (owned by another user)."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFO
+        if handle:
+            kernel32.CloseHandle(handle)
+            return True
+        return kernel32.GetLastError() == 5  # ERROR_ACCESS_DENIED => still exists
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # exists, owned by another user
+    except OSError:
+        return True
+    return True
+
+
 def lock_holder() -> str | None:
-    """Read the `.ingest.lock` holder written by `ingest_lock()`, if any."""
+    """Read `.ingest.lock` holder, ignoring a leftover from a dead PID.
+
+    `ingest_lock()` writes `pid <N> started ...`. A crashed worker leaves that
+    text behind even though POSIX `flock` was already released; reporting that
+    dead PID in a 409 would send the admin chasing a ghost. The lock file is
+    never deleted or bypassed.
+    """
     from common import config
 
     path = Path(config.SETTINGS.temp_dir).resolve() / ".ingest.lock"
     try:
-        return path.read_text(encoding="utf-8").strip() or None
+        holder = path.read_text(encoding="utf-8").strip() or None
     except OSError:
         return None
+    if holder:
+        parts = holder.split()
+        if len(parts) >= 2 and parts[0] == "pid":
+            try:
+                if not _pid_alive(int(parts[1])):
+                    return None
+            except ValueError:
+                pass
+    return holder
 
 
 def _utc_now() -> str:
@@ -70,8 +109,8 @@ def get_job(job_id: str) -> dict | None:
     return _read(jobs_dir() / f"{job_id}.json")
 
 
-def list_jobs(limit: int = 50) -> list[dict]:
-    """Most recent jobs first."""
+def _all_records() -> list[dict]:
+    """All job records, most recent first (no arbitrary cap for queue checks)."""
     directory = jobs_dir()
     if not directory.exists():
         return []
@@ -81,15 +120,47 @@ def list_jobs(limit: int = 50) -> list[dict]:
         if record is not None:
             records.append(record)
     records.sort(key=lambda item: str(item.get("created_at", "")), reverse=True)
-    return records[:limit]
+    return records
+
+
+def list_jobs(limit: int = 50) -> list[dict]:
+    """Most recent jobs first."""
+    return _all_records()[:limit]
 
 
 def active_job() -> dict | None:
     """Return the queued/running job, if one exists (single writer at a time)."""
-    for record in reversed(list_jobs(limit=200)):
+    for record in reversed(_all_records()):
         if record.get("status") in ACTIVE_STATUSES:
             return record
     return None
+
+
+def recover_stale_jobs() -> list[dict]:
+    """Fail `running` jobs whose worker process is gone (call on worker startup).
+
+    A killed worker leaves `status="running"` forever, which would block every
+    later enqueue. `claim_next()` stamps `worker_pid`; if that PID is dead (or
+    absent from a pre-hardening record), the job is marked `failed` so an admin
+    can re-enqueue it explicitly. Live workers' jobs are untouched.
+    """
+    recovered = []
+    with _lock:
+        for record in _all_records():
+            if record.get("status") != "running":
+                continue
+            pid = record.get("worker_pid")
+            if pid is not None and _pid_alive(int(pid)):
+                continue
+            record.update(
+                status="failed",
+                error="Worker berhenti sebelum job selesai; jalankan ulang dengan konfirmasi.",
+                progress="Gagal (worker terhenti).",
+                finished_at=_utc_now(),
+            )
+            _write(jobs_dir() / f"{record['id']}.json", record)
+            recovered.append(record)
+    return [item for item in recovered if item is not None]
 
 
 def enqueue(action: str, requested_by: str, confirm_token: str) -> dict:
@@ -122,13 +193,13 @@ def enqueue(action: str, requested_by: str, confirm_token: str) -> dict:
 def claim_next() -> dict | None:
     """Atomically move the oldest `queued` job to `running`."""
     with _lock:
-        records = list_jobs(limit=200)
-        queued = [r for r in reversed(records) if r.get("status") == "queued"]
+        queued = [r for r in reversed(_all_records()) if r.get("status") == "queued"]
         if not queued:
             return None
         record = queued[0]
         record["status"] = "running"
         record["started_at"] = _utc_now()
+        record["worker_pid"] = os.getpid()
         record["progress"] = f"Menjalankan {record['label']}..."
         _write(jobs_dir() / f"{record['id']}.json", record)
         return record
