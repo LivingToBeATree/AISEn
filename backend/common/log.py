@@ -102,6 +102,12 @@ EVENT_NAMES = frozenset({
     "admin_logout",
     "admin_setting_changed",
     "admin_override_invalid",
+    "admin_job_enqueued",
+    "admin_job_started",
+    "admin_job_completed",
+    "admin_job_failed",
+    "admin_job_data_deleted",
+    "admin_worker_ready",
 })
 
 # A run ID is scoped to one ingestion execution and copied into every log record.

@@ -24,12 +24,13 @@ from service.admin.auth import (
     set_session_cookie,
 )
 from service.admin.catalog import (
+    ACTION_BY_KEY,
     RISK_LEVELS,
     SETTINGS_CATALOG,
     SPEC_BY_KEY,
     catalog_payload,
 )
-from service.admin import overrides, runtime
+from service.admin import jobs, overrides, runtime
 from service.admin.status import admin_status
 from service.admin.validation import SettingsValidationError, coerce_value
 from service.jsonapi.errors import error_response
@@ -46,6 +47,11 @@ class SettingUpdate(BaseModel):
     key: str
     value: Any = None
     reset: bool = False
+
+
+class JobRequest(BaseModel):
+    action: str
+    confirm_token: str
 
 
 def _client_ip(request: Request) -> str:
@@ -174,8 +180,79 @@ async def get_settings(username: str = Depends(require_admin)) -> dict:
 
 @router.get("/status")
 async def status(request: Request, username: str = Depends(require_admin)) -> dict:
-    """Pending restart/rebuild actions and index mismatch for the dashboard."""
-    return admin_status(getattr(request.app.state, "collection", None))
+    """Pending restart/rebuild actions, index mismatch, and active job."""
+    payload = admin_status(getattr(request.app.state, "collection", None))
+    payload["active_job"] = jobs.active_job()
+    return payload
+
+
+@router.get("/jobs")
+async def list_jobs(username: str = Depends(require_admin)) -> dict:
+    """Recent heavy jobs, newest first."""
+    return {"jobs": jobs.list_jobs()}
+
+
+@router.get("/jobs/{job_id}")
+async def get_job(
+    job_id: str, request: Request, username: str = Depends(require_admin)
+) -> JSONResponse:
+    """One job record, or 404 when the id is unknown."""
+    record = jobs.get_job(job_id)
+    if record is None:
+        return error_response(
+            404, "job_not_found", "Not Found",
+            "Job tidak ditemukan.", None,
+            getattr(request.state, "request_id", "-"),
+        )
+    return JSONResponse(record)
+
+
+@router.post("/jobs")
+async def create_job(
+    request: Request,
+    body: JobRequest,
+    username: str = Depends(require_admin),
+) -> JSONResponse:
+    """Enqueue a destructive/heavy job after typed confirmation; single writer only."""
+    request_id = getattr(request.state, "request_id", "-")
+    spec = ACTION_BY_KEY.get(body.action)
+    if spec is None:
+        return error_response(
+            404, "unknown_action", "Not Found",
+            "Aksi tidak dikenal.", {"pointer": "/action"}, request_id,
+        )
+    if body.confirm_token != spec.confirm_phrase:
+        return error_response(
+            422, "confirmation_required", "Unprocessable Entity",
+            f"Konfirmasi harus tepat: ketik '{spec.confirm_phrase}'.",
+            {"pointer": "/confirm_token"}, request_id,
+        )
+    holder = jobs.lock_holder()
+    try:
+        record = jobs.enqueue(body.action, username, body.confirm_token)
+    except RuntimeError:
+        active = jobs.active_job()
+        detail = "Sedang ada job berat berjalan; tunggu hingga selesai."
+        if active:
+            detail = (
+                f"Job {active['id']} ({active['status']}) sedang berjalan; "
+                "tunggu hingga selesai."
+            )
+        if holder:
+            detail += f" Pemegang kunci: {holder}."
+        return error_response(
+            409, "job_in_progress", "Conflict", detail, None, request_id,
+        )
+    log.info(
+        "admin job enqueued",
+        extra={"event": "admin_job_enqueued", "extra_data": {
+            "request_id": request_id,
+            "username": username,
+            "job_id": record["id"],
+            "action": record["action"],
+        }},
+    )
+    return JSONResponse(status_code=202, content={"status": "queued", "job": record})
 
 
 @router.put("/settings")
