@@ -30,6 +30,7 @@ from service.admin.catalog import (
     catalog_payload,
 )
 from service.admin import overrides, runtime
+from service.admin.status import admin_status
 from service.admin.validation import SettingsValidationError, coerce_value
 from service.jsonapi.errors import error_response
 
@@ -171,13 +172,19 @@ async def get_settings(username: str = Depends(require_admin)) -> dict:
     return {"settings": entries}
 
 
+@router.get("/status")
+async def status(request: Request, username: str = Depends(require_admin)) -> dict:
+    """Pending restart/rebuild actions and index mismatch for the dashboard."""
+    return admin_status(getattr(request.app.state, "collection", None))
+
+
 @router.put("/settings")
 async def put_setting(
     request: Request,
     body: SettingUpdate,
     username: str = Depends(require_admin),
 ) -> JSONResponse:
-    """Apply a `safe_live` setting immediately; other risks need a later task's flow."""
+    """Save an override; apply `safe_live` now and signal restart/rebuild otherwise."""
     request_id = getattr(request.state, "request_id", "-")
     spec = SPEC_BY_KEY.get(body.key)
     if spec is None:
@@ -185,12 +192,12 @@ async def put_setting(
             404, "unknown_setting", "Not Found",
             "Setelan tidak dikenal.", None, request_id,
         )
-    if spec.risk != "safe_live":
+    if spec.risk == "destructive":
         return error_response(
             409,
             "apply_mode_not_allowed",
             "Conflict",
-            f"{spec.label} membutuhkan {RISK_LEVELS[spec.risk]}: {spec.effect}",
+            f"{spec.label} membutuhkan konfirmasi aksi berat, bukan PUT /settings.",
             {"pointer": "/key"},
             request_id,
         )
@@ -205,24 +212,38 @@ async def put_setting(
                 str(exc), {"pointer": "/value"}, request_id,
             )
 
-    # Validate cross-field rules (threshold order, SUMMARY_TOP_K <= SEARCH_N_RESULTS)
-    # before writing anything to disk.
-    if spec.field is not None and not body.reset:
+    # Preflight the full candidate configuration before writing anything:
+    # combined overrides can conflict even when each edit is individually valid,
+    # and a bad TZ / device / window would make the next API start fail.
+    if not body.reset:
         candidate_env = dict(os.environ)
         candidate_env.update(overrides.load())
         candidate_env[spec.key] = coerced
         try:
             Settings.from_env(candidate_env)
         except ValueError as exc:
+            restart_key = spec.risk != "safe_live"
             return error_response(
-                422, "invalid_configuration", "Unprocessable Entity",
-                str(exc), {"pointer": "/value"}, request_id,
+                422,
+                "restart_preflight_failed" if restart_key else "invalid_configuration",
+                "Unprocessable Entity",
+                f"Perubahan ini akan membuat API gagal saat restart: {exc}"
+                if restart_key
+                else str(exc),
+                {"pointer": "/value"},
+                request_id,
             )
 
-    before = _current_value(spec)
+    before = "<redacted>" if spec.secret else _current_value(spec)
     overrides.save({spec.key: coerced})
     runtime.refresh()
-    after = _current_value(spec)
+    applied = spec.risk == "safe_live"
+    requires = (
+        None
+        if applied
+        else "restart" if spec.risk == "restart_required" else "rebuild_index"
+    )
+    after = "<redacted>" if spec.secret else _current_value(spec)
     log.info(
         "admin setting changed",
         extra={"event": "admin_setting_changed", "extra_data": {
@@ -234,16 +255,29 @@ async def put_setting(
             "after": after,
         }},
     )
-    return JSONResponse({
+    if body.reset:
+        message = "Penimpaan admin dihapus; nilai kembali ke .env / bawaan."
+    elif applied:
+        message = "Perubahan langsung berlaku."
+    elif requires == "restart":
+        message = "Tersimpan. Restart API diperlukan agar perubahan berlaku."
+    else:
+        message = (
+            "Tersimpan. Rebuild index penuh diperlukan agar vektor sesuai "
+            "dengan konfigurasi baru."
+        )
+    payload = {
         "status": "ok",
         "key": spec.key,
-        "value": after,
         "risk": spec.risk,
         "risk_label": RISK_LEVELS[spec.risk],
-        "applied": True,
-        "message": (
-            "Penimpaan admin dihapus; nilai kembali ke .env / bawaan."
-            if body.reset
-            else "Perubahan langsung berlaku."
-        ),
-    })
+        "applied": applied,
+        "requires": requires,
+        "guidance": spec.effect,
+        "message": message,
+    }
+    if spec.secret:
+        payload["configured"] = bool(runtime.runtime_env(spec.key))
+    else:
+        payload["value"] = after
+    return JSONResponse(payload)

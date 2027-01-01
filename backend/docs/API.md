@@ -529,12 +529,19 @@ All settings routes require the admin session cookie.
 |---|---|---|
 | `/api/v1/admin/catalog` | `GET` | `{"risk_levels", "settings": [...], "actions": [...]}` — the single source of UI guidance; each entry has `key`, `label`, `description` (fungsi), `effect` (akibat), `risk`, `risk_label`, `type`, `choices`, `min`, `max`, `secret`, `runtime`. Actions also carry `confirm_phrase`. |
 | `/api/v1/admin/settings` | `GET` | `{"settings": {key: {"value"\|"configured", "source", "apply_mode"}}}` |
-| `/api/v1/admin/settings` | `PUT` | `{"status": "ok", "key", "value", "risk", "risk_label", "applied", "message"}` |
+| `/api/v1/admin/settings` | `PUT` | `{"status": "ok", "key", "risk", "risk_label", "applied", "requires", "guidance", "message", "value"\|"configured"}` |
+| `/api/v1/admin/status` | `GET` | `{"pending_restart": [...], "pending_rebuild": [...], "index_mismatch", "requires_restart", "requires_rebuild", "active_job"}` |
 
 - Risk levels and apply modes: `safe_live` → **Aman langsung**; `restart_required` → **Butuh restart**; `rebuild_index` → **Butuh rebuild index**; `destructive` → **Berat / merusak** (jobs only, never a `PUT /settings`).
 - Secrets (`GEMINI_API_KEY`, `ALERT_WEBHOOK_URL`) are **never** returned: `/settings` reports only `configured: true/false` and omits `value`. Setting or clearing them happens through `PUT` with the secret in the request body, which is never logged.
 - `source` is `override`, `env`, or `default`; `override` values live in git-ignored `data/admin/overrides.json` (inside the shared `../data` mount, `0600` on POSIX because secrets are stored there in plaintext for restart bootstrap), with `.env` as the baseline.
-- `PUT /settings` accepts `{"key": "...", "value": ...}` for `safe_live` settings and applies them to the running API immediately (`threshold_*`, `rate_limit_*`, `SEARCH_N_RESULTS`, `SUMMARY_TOP_K`, `SUMMARY_ENABLED`, `LLM_TIMEOUT_SECONDS`). Other risk levels return `409 apply_mode_not_allowed` with the guidance for that setting. `{"key": "...", "reset": true}` removes an override so the value falls back to `.env` / default.
+- `PUT /settings` accepts `{"key": "...", "value": ...}` for every catalog setting except destructive actions:
+  - `safe_live` → `applied: true`, `requires: null`, effective on the next request.
+  - `restart_required` → `applied: false`, `requires: "restart"`, saved override takes effect when the API restarts (applied to `os.environ` by `service/admin/bootstrap.py` before `common.config` is imported).
+  - `rebuild_index` → `applied: false`, `requires: "rebuild_index"`, saved override takes effect on restart and requires a full index rebuild to align stored vectors.
+  - `{"key": "...", "reset": true}` removes an override so the value falls back to `.env` / default (for restart/rebuild keys, restart is still needed for the running process).
+- `GET /status` lists pending restart/rebuild override keys and compares effective configured embedding model, dtype, and window with collection metadata (`index_mismatch`; absent or unreadable metadata means unknown, not wrong). It reflects effective (override-layered) settings right away, while `pending_restart` / `pending_rebuild` tell the UI that the running process still needs a restart or index rebuild.
+- Restart/rebuild overrides are preflighted with `Settings.from_env(candidate_env)` before saving, so a bad `TZ` or conflicting combination cannot lock out the next API start (`422 restart_preflight_failed`).
 - Invalid values (type, bounds, choices, or cross-field rules like `THRESHOLD_DEFAULT` between min/max and `SUMMARY_TOP_K <= SEARCH_N_RESULTS`) return `422` without writing anything. Unknown keys return `404 unknown_setting`.
 - `SUMMARY_ENABLED=0` disables Gemini calls and returns `list_only` with `summary_error: "Ringkasan AI dinonaktifkan oleh admin."`.
 - Every accepted change emits a structured `admin_setting_changed` log event with actor, key, before/after (secrets redacted), and `request_id`.
