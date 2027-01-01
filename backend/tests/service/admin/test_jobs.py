@@ -200,6 +200,27 @@ def test_invalid_poll_seconds_falls_back(monkeypatch):
     assert worker._default_poll_seconds() == 0.5
 
 
+def test_queue_mutations_use_cross_process_lock(admin_client, monkeypatch):
+    from contextlib import contextmanager
+
+    calls = []
+    real = jobs._queue_file_lock
+
+    @contextmanager
+    def tracked():
+        calls.append("lock")
+        with real():
+            yield
+
+    monkeypatch.setattr(jobs, "_queue_file_lock", tracked)
+    assert _post_job(admin_client).status_code == 202
+    assert jobs.claim_next()["status"] == "running"
+    assert jobs.update_job(jobs.list_jobs()[0]["id"], progress="x")["progress"] == "x"
+    assert jobs.recover_stale_jobs() == []
+    assert calls.count("lock") >= 4
+    assert (jobs.jobs_dir() / ".queue.lock").exists()
+
+
 def test_jobs_require_admin_session(admin_client):
     admin_client.post("/api/v1/admin/logout")
     assert admin_client.get("/api/v1/admin/jobs").status_code == 401

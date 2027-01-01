@@ -112,6 +112,8 @@ services:
   # Executes heavy jobs enqueued from /api/v1/admin/jobs. Uses the same
   # INGEST=1 image as `tools` (so ingestion/ and its single-writer lock are
   # present) but runs continuously and shares only ../data with the API.
+  # Run exactly one worker replica: queue mutations are cross-process locked in
+  # data/admin/jobs/, and actual ingest execution is also guarded by .ingest.lock.
   admin-worker:
     image: aisen-tools:latest
     build:

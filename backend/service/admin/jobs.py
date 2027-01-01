@@ -13,9 +13,10 @@ import json
 import os
 import secrets
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from service.admin.catalog import ACTION_BY_KEY
 from service.admin.overrides import admin_dir
@@ -26,6 +27,33 @@ _lock = threading.Lock()
 
 def jobs_dir() -> Path:
     return admin_dir() / "jobs"
+
+
+@contextmanager
+def _queue_file_lock() -> Iterator[None]:
+    """Cross-process guard for queue mutations (POSIX flock, same as audit/ingest_lock).
+
+    The in-process `threading.Lock` prevents races inside one process; this
+    lock prevents two API/worker processes sharing `../data` from claiming or
+    enqueuing the same job at once. On non-POSIX platforms the flock is skipped
+    (single-host dev); Docker/Linux deployments are the enforced target.
+    """
+    path = jobs_dir() / ".queue.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _lock:
+        handle = path.open("a+", encoding="utf-8")
+        try:
+            if os.name != "nt":
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            yield
+        finally:
+            if os.name != "nt":
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            handle.close()
 
 
 def _pid_alive(pid: int) -> bool:
@@ -145,7 +173,7 @@ def recover_stale_jobs() -> list[dict]:
     can re-enqueue it explicitly. Live workers' jobs are untouched.
     """
     recovered = []
-    with _lock:
+    with _queue_file_lock():
         for record in _all_records():
             if record.get("status") != "running":
                 continue
@@ -170,7 +198,7 @@ def enqueue(action: str, requested_by: str, confirm_token: str) -> dict:
         raise KeyError(action)
     if confirm_token != spec.confirm_phrase:
         raise ValueError("confirmation_required")
-    with _lock:
+    with _queue_file_lock():
         if active_job() is not None:
             raise RuntimeError("job_in_progress")
         record = {
@@ -192,7 +220,7 @@ def enqueue(action: str, requested_by: str, confirm_token: str) -> dict:
 
 def claim_next() -> dict | None:
     """Atomically move the oldest `queued` job to `running`."""
-    with _lock:
+    with _queue_file_lock():
         queued = [r for r in reversed(_all_records()) if r.get("status") == "queued"]
         if not queued:
             return None
@@ -206,7 +234,7 @@ def claim_next() -> dict | None:
 
 
 def update_job(job_id: str, **changes: Any) -> dict | None:
-    with _lock:
+    with _queue_file_lock():
         record = get_job(job_id)
         if record is None:
             return None
