@@ -534,6 +534,7 @@ All settings routes require the admin session cookie.
 | `/api/v1/admin/jobs` | `GET` | `{"jobs": [{id, action, label, requested_by, created_at, started_at, finished_at, status, progress, error, command}, ...]}` — newest first, max 50 |
 | `/api/v1/admin/jobs` | `POST` | `202 {"status": "queued", "job": {...}}`; body `{"action": "run_ingest"\|"rebuild_index"\|"delete_data", "confirm_token": "<action.confirm_phrase>"}` |
 | `/api/v1/admin/jobs/{job_id}` | `GET` | one job record, or `404 job_not_found` |
+| `/api/v1/admin/audit` | `GET` | `{"events": [...]}` — newest first; query `limit` (1–500, default 100), `action`, `actor` |
 
 - Risk levels and apply modes: `safe_live` → **Aman langsung**; `restart_required` → **Butuh restart**; `rebuild_index` → **Butuh rebuild index**; `destructive` → **Berat / merusak** (jobs only, never a `PUT /settings`).
 - Secrets (`GEMINI_API_KEY`, `ALERT_WEBHOOK_URL`) are **never** returned: `/settings` reports only `configured: true/false` and omits `value`. Setting or clearing them happens through `PUT` with the secret in the request body, which is never logged.
@@ -549,6 +550,7 @@ All settings routes require the admin session cookie.
 - Invalid values (type, bounds, choices, or cross-field rules like `THRESHOLD_DEFAULT` between min/max and `SUMMARY_TOP_K <= SEARCH_N_RESULTS`) return `422` without writing anything. Unknown keys return `404 unknown_setting`.
 - `SUMMARY_ENABLED=0` disables Gemini calls and returns `list_only` with `summary_error: "Ringkasan AI dinonaktifkan oleh admin."`.
 - Every accepted change emits a structured `admin_setting_changed` log event with actor, key, before/after (secrets redacted), and `request_id`.
+- `GET /audit` reads the append-only `data/admin/audit.jsonl` written by both the API and `admin-worker` (one JSON object per line: `timestamp`, `actor`, `action`, `key`, `before`, `after`, `outcome`, `request_id`, `job_id`, `detail`). It records `login` (success and failure), `logout`, `setting_changed` (accepted and rejected), `job_enqueued` (accepted and rejected), `job_started`, and `job_finished`. Known secret values (`GEMINI_API_KEY`, `ALERT_WEBHOOK_URL`, `ADMIN_PASSWORD_HASH`) and secret-shaped fields (`password`, `confirm_token`, `api_key`, `authorization`, `cookie`, ...) are replaced with `"<redacted>"` before the line is written, so neither the file nor the API response can expose credentials; redaction is deliberately conservative (known secrets + secret-shaped keys + obvious `Bearer`/`token=`/URL-userinfo patterns, and capped detail length), so arbitrary credentials echoed inside third-party/CLI error strings are not guaranteed to be recognised. Appends/rotation are serialised across API and worker processes with `flock` on a dedicated lock file on POSIX (`0600` file mode). `ADMIN_AUDIT_MAX_BYTES` (default 10485760) and `ADMIN_AUDIT_MAX_FILES` (default 5) cap growth by rotating `audit.jsonl` to numbered backups.
 
 ---
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from typing import Any
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
@@ -30,7 +30,7 @@ from service.admin.catalog import (
     SPEC_BY_KEY,
     catalog_payload,
 )
-from service.admin import jobs, overrides, runtime
+from service.admin import audit, jobs, overrides, runtime
 from service.admin.status import admin_status
 from service.admin.validation import SettingsValidationError, coerce_value
 from service.jsonapi.errors import error_response
@@ -79,6 +79,10 @@ async def login(request: Request, body: LoginRequest) -> JSONResponse:
             {"Retry-After": str(retry_after or 60)},
         )
     if not authenticate(body.username, body.password):
+        audit.record(
+            "login", actor=body.username, outcome="failed",
+            request_id=request_id, detail="invalid_credentials",
+        )
         log.warning(
             "admin login failed",
             extra={"event": "admin_login_failed", "extra_data": {
@@ -95,6 +99,7 @@ async def login(request: Request, body: LoginRequest) -> JSONResponse:
             request_id,
         )
     token = sessions.create(body.username)
+    audit.record("login", actor=body.username, request_id=request_id)
     log.info(
         "admin login succeeded",
         extra={"event": "admin_login_succeeded", "extra_data": {
@@ -115,6 +120,7 @@ async def logout(
     """Revoke the current session in this process and clear its cookie."""
     request_id = getattr(request.state, "request_id", "-")
     sessions.delete(request.cookies.get(SESSION_COOKIE))
+    audit.record("logout", actor=username, request_id=request_id)
     log.info(
         "admin logout",
         extra={"event": "admin_logout", "extra_data": {
@@ -186,6 +192,17 @@ async def status(request: Request, username: str = Depends(require_admin)) -> di
     return payload
 
 
+@router.get("/audit")
+async def get_audit(
+    limit: int = Query(100, ge=1, le=500),
+    action: str | None = None,
+    actor: str | None = None,
+    username: str = Depends(require_admin),
+) -> dict:
+    """Newest-first append-only history of who changed what."""
+    return {"events": audit.list_events(limit, action=action, actor=actor)}
+
+
 @router.get("/jobs")
 async def list_jobs(username: str = Depends(require_admin)) -> dict:
     """Recent heavy jobs, newest first."""
@@ -217,11 +234,19 @@ async def create_job(
     request_id = getattr(request.state, "request_id", "-")
     spec = ACTION_BY_KEY.get(body.action)
     if spec is None:
+        audit.record(
+            "job_enqueued", actor=username, outcome="failed", key=body.action,
+            request_id=request_id, detail="unknown_action",
+        )
         return error_response(
             404, "unknown_action", "Not Found",
             "Aksi tidak dikenal.", {"pointer": "/action"}, request_id,
         )
     if body.confirm_token != spec.confirm_phrase:
+        audit.record(
+            "job_enqueued", actor=username, outcome="failed", key=body.action,
+            request_id=request_id, detail="confirmation_required",
+        )
         return error_response(
             422, "confirmation_required", "Unprocessable Entity",
             f"Konfirmasi harus tepat: ketik '{spec.confirm_phrase}'.",
@@ -240,9 +265,18 @@ async def create_job(
             )
         if holder:
             detail += f" Pemegang kunci: {holder}."
+        audit.record(
+            "job_enqueued", actor=username, outcome="failed", key=body.action,
+            job_id=active["id"] if active else None,
+            request_id=request_id, detail="job_in_progress",
+        )
         return error_response(
             409, "job_in_progress", "Conflict", detail, None, request_id,
         )
+    audit.record(
+        "job_enqueued", actor=username, key=record["action"],
+        job_id=record["id"], request_id=request_id,
+    )
     log.info(
         "admin job enqueued",
         extra={"event": "admin_job_enqueued", "extra_data": {
@@ -265,11 +299,19 @@ async def put_setting(
     request_id = getattr(request.state, "request_id", "-")
     spec = SPEC_BY_KEY.get(body.key)
     if spec is None:
+        audit.record(
+            "setting_changed", actor=username, outcome="failed", key=body.key,
+            request_id=request_id, detail="unknown_setting",
+        )
         return error_response(
             404, "unknown_setting", "Not Found",
             "Setelan tidak dikenal.", None, request_id,
         )
     if spec.risk == "destructive":
+        audit.record(
+            "setting_changed", actor=username, outcome="failed", key=body.key,
+            request_id=request_id, detail="apply_mode_not_allowed",
+        )
         return error_response(
             409,
             "apply_mode_not_allowed",
@@ -284,6 +326,10 @@ async def put_setting(
         try:
             coerced = coerce_value(spec, body.value)
         except SettingsValidationError as exc:
+            audit.record(
+                "setting_changed", actor=username, outcome="failed", key=body.key,
+                request_id=request_id, detail=str(exc),
+            )
             return error_response(
                 422, "invalid_setting_value", "Unprocessable Entity",
                 str(exc), {"pointer": "/value"}, request_id,
@@ -300,6 +346,10 @@ async def put_setting(
             Settings.from_env(candidate_env)
         except ValueError as exc:
             restart_key = spec.risk != "safe_live"
+            audit.record(
+                "setting_changed", actor=username, outcome="failed", key=body.key,
+                request_id=request_id, detail=str(exc),
+            )
             return error_response(
                 422,
                 "restart_preflight_failed" if restart_key else "invalid_configuration",
@@ -321,6 +371,11 @@ async def put_setting(
         else "restart" if spec.risk == "restart_required" else "rebuild_index"
     )
     after = "<redacted>" if spec.secret else _current_value(spec)
+    audit.record(
+        "setting_changed", actor=username, key=spec.key,
+        before=before, after=after, request_id=request_id,
+        detail="reset" if body.reset else spec.risk,
+    )
     log.info(
         "admin setting changed",
         extra={"event": "admin_setting_changed", "extra_data": {

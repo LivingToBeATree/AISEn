@@ -51,6 +51,7 @@ The serving API reads `service/admin/runtime.py::runtime_settings()`, which laye
 | `service/admin/validation.py` | value coercion and bounds for `PUT /settings` | `coerce_value`, `SettingsValidationError` |
 | `service/admin/jobs.py` | file-backed job queue under `data/admin/jobs/` shared by API and worker | `enqueue`, `claim_next`, `update_job`, `active_job`, `lock_holder` |
 | `service/admin/worker.py` | `INGEST=1` worker executing queued jobs under `ingest_lock()` | `run_once`, `execute_job`, `main` |
+| `service/admin/audit.py` | append-only, redacted `data/admin/audit.jsonl` shared by API and worker | `record`, `list_events`, `audit_path` |
 | `service/schemas.py` | response models | `JournalsDocument`, `JSONAPIErrorResponse`, `HealthResponse`, `ReadyResponse`, resource/meta models |
 | `service/examples.py` | OpenAPI examples | `JOURNAL_ERRORS`, `_example`, `_error_example` |
 | `service/jsonapi/errors.py` | JSON:API error envelope | `JSONAPI_MEDIA_TYPE`, `error_response`, `journal_query_error` |
