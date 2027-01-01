@@ -135,6 +135,8 @@ function SearchPageContent() {
     title: result.attributes.title,
     authors: result.attributes.authors,
     score: result.meta.score,
+    date: result.attributes.date,
+    url: result.attributes.url,
   }));
 
   const totalPages = Math.max(

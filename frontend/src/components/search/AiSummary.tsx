@@ -1,10 +1,11 @@
-import { BookOpen, Copy } from "lucide-react";
-import { useState } from "react";
+import { BookOpen, Copy, List } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
 
 import SummaryText from "@/components/search/SummaryText";
 import type { CitationSource } from "@/components/search/SummaryText";
 import { SUMMARY_SOURCE_LIMIT } from "@/config/search";
-import { copyText } from "@/utils/format";
+import { extractCitationRanks } from "@/utils/citations";
+import { copyText, formatCitation } from "@/utils/format";
 
 interface AiSummaryProps {
   summary: string;
@@ -22,7 +23,7 @@ export default function AiSummary({
   sources,
   onCitationClick,
 }: AiSummaryProps) {
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<"summary" | "citations" | null>(null);
 
   const sections = summary
     .split(/\n{2,}/)
@@ -32,11 +33,39 @@ export default function AiSummary({
   const sourceCount = Math.min(resultCount, SUMMARY_SOURCE_LIMIT);
   const rangeLabel = yearRange ? ` · ${yearRange}` : "";
 
+  const citationLines = useMemo(() => {
+    const lines: string[] = [];
+    for (const rank of extractCitationRanks(summary)) {
+      const source = sources.find((item) => item.rank === rank);
+      if (!source) continue;
+      const citation = formatCitation({
+        authors: source.authors,
+        title: source.title,
+        date: source.date,
+        url: source.url,
+      });
+      if (citation) lines.push(`[${rank}] ${citation}`);
+    }
+    return lines;
+  }, [summary, sources]);
+
+  useEffect(() => {
+    if (copied === null) return;
+    const timer = window.setTimeout(() => setCopied(null), 1800);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
+
   async function handleCopy() {
     const ok = await copyText(summary);
     if (!ok) return;
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1800);
+    setCopied("summary");
+  }
+
+  async function handleCopyCitations() {
+    if (citationLines.length === 0) return;
+    const ok = await copyText(citationLines.join("\n"));
+    if (!ok) return;
+    setCopied("citations");
   }
 
   return (
@@ -56,14 +85,31 @@ export default function AiSummary({
           </p>
         </div>
 
-        <button
-          type="button"
-          className="ai-summary-copy"
-          onClick={() => void handleCopy()}
-        >
-          <Copy />
-          {copied ? "Tersalin" : "Salin ringkasan"}
-        </button>
+        <div className="ai-summary-actions">
+          <button
+            type="button"
+            className="ai-summary-copy"
+            onClick={() => void handleCopy()}
+          >
+            <Copy />
+            {copied === "summary" ? "Tersalin" : "Salin ringkasan"}
+          </button>
+
+          <button
+            type="button"
+            className="ai-summary-copy"
+            onClick={() => void handleCopyCitations()}
+            disabled={citationLines.length === 0}
+            title={
+              citationLines.length === 0
+                ? "Tidak ada sitasi pada ringkasan"
+                : "Salin semua sitasi yang dirujuk ringkasan"
+            }
+          >
+            <List />
+            {copied === "citations" ? "Tersalin" : "Salin sitasi"}
+          </button>
+        </div>
       </div>
 
       <div className="ai-summary-content">

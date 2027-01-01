@@ -1,5 +1,6 @@
 import { Fragment, type ReactNode, useState } from "react";
 
+import { CITATION_PART, SUMMARY_PARTS, parseCitationRanks } from "@/utils/citations";
 import { toMatchPercentage } from "@/utils/number";
 
 export interface CitationSource {
@@ -7,6 +8,8 @@ export interface CitationSource {
   title: string;
   authors: string;
   score: number;
+  date?: string;
+  url?: string;
 }
 
 interface SummaryTextProps {
@@ -28,7 +31,7 @@ export default function SummaryText({
   const [activeKey, setActiveKey] = useState<string | null>(null);
 
   return text
-    .split(/(\*\*[^*]+\*\*|\*[^*]+\*|\[\d+(?:\s*,\s*\d+)*\])/)
+    .split(SUMMARY_PARTS)
     .map((part, index) => {
       if (/^\*\*[^*]+\*\*$/.test(part)) {
         return <strong key={index}>{part.slice(2, -2)}</strong>;
@@ -38,10 +41,10 @@ export default function SummaryText({
         return <em key={index}>{part.slice(1, -1)}</em>;
       }
 
-      const citation = /^\[(\d+(?:\s*,\s*\d+)*)\]$/.exec(part);
+      const citation = CITATION_PART.exec(part);
 
       if (citation) {
-        const ranks = citation[1].split(",").map((rank) => Number(rank.trim()));
+        const ranks = parseCitationRanks(citation[1]);
 
         return (
           <Fragment key={index}>
