@@ -24,6 +24,8 @@ from common.config import SETTINGS
 from common.model_loader import load_embedding_model
 
 from service import bookkeeping, schemas
+from service.admin.auth import AdminAuthError
+from service.admin.router import router as admin_router
 from service.bookkeeping import _last_ingest, _last_oai_sync_failure
 from service.jsonapi import params as jsonapi_params
 from service.jsonapi.errors import error_response
@@ -228,10 +230,14 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# Admin sessions use cookies, so browsers need `allow_credentials` for explicit
+# origins. Starlette refuses `*` together with credentials, so wildcard CORS
+# stays credential-free.
+_cors_origins = list(SETTINGS.cors_allow_origins)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=list(SETTINGS.cors_allow_origins),
-    allow_credentials=False,
+    allow_origins=_cors_origins,
+    allow_credentials="*" not in _cors_origins,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -239,6 +245,20 @@ app.add_middleware(
 app.middleware("http")(request_context)
 app.exception_handler(Exception)(unhandled_exception)
 app.exception_handler(MediaTypeError)(media_type_error)
+app.include_router(admin_router)
+
+
+@app.exception_handler(AdminAuthError)
+async def admin_auth_error(request: Request, exc: AdminAuthError) -> JSONResponse:
+    """Render admin auth/CSRF failures in the same JSON:API envelope."""
+    return error_response(
+        status=exc.status_code,
+        code=exc.code,
+        title="Admin API Error",
+        detail=exc.detail,
+        source=None,
+        request_id=getattr(request.state, "request_id", "-"),
+    )
 
 
 # Process-local, per-client-IP limits (see service/ratelimit.py). One window

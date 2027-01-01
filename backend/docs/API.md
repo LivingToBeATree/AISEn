@@ -13,6 +13,7 @@ status, and error below matches `service/main.py` (app version `0.3.0`).
 - [`GET /api/v1/journals`](#get-apiv1journals)
 - [`GET /health`](#get-health)
 - [`GET /ready`](#get-ready)
+- [Admin authentication](#admin-authentication)
 - [Errors](#errors)
 - [CORS](#cors)
 - [Limits and timing](#limits-and-timing)
@@ -479,6 +480,48 @@ appear. Use `GET /api/v1/journals` to prove the LLM actually responds.
 
 ---
 
+## Admin authentication
+
+All `/api/v1/admin/*` endpoints are gated by a session cookie. Public search
+(`GET /api/v1/journals`), `/health`, and `/ready` stay open.
+
+Credentials come from `ADMIN_USERNAME` and `ADMIN_PASSWORD_HASH` in the
+environment. The hash is a stdlib scrypt string `scrypt$<salt_hex>$<hash_hex>`;
+generate it from `backend/` with `python -m service.admin.auth`. When either
+variable is unset, every admin endpoint fails closed with `503`
+(`admin_not_configured`) — there is no default username or password.
+
+| Endpoint | Method | Auth | Response |
+|---|---|---|---|
+| `/api/v1/admin/login` | `POST` | credentials in body `{"username", "password"}` | `200 {"status": "ok", "username": "..."}` + `Set-Cookie: aisen_admin_session=...; HttpOnly; SameSite=Strict; Path=/` (`Secure` on HTTPS or when `ADMIN_COOKIE_SECURE` is truthy) |
+| `/api/v1/admin/me` | `GET` | session cookie | `200 {"username": "..."}` |
+| `/api/v1/admin/logout` | `POST` | session cookie | `200 {"status": "ok"}` + cookie cleared |
+
+- Sessions live in process memory with an 8-hour TTL; restarting the API logs
+  every admin out.
+- Login is rate-limited to 8 attempts per minute per client IP (`429`,
+  `Retry-After`), and failed logins emit `admin_login_failed`.
+- State-changing admin requests (`POST`/`PUT`/`PATCH`/`DELETE`) check `Origin`
+  when the header is present: the origin must match the request host or appear
+  in `CORS_ALLOW_ORIGINS`, otherwise `403` (`origin_not_allowed`). This
+  complements `SameSite=Strict`.
+- Auth/CSRF errors use the same JSON:API error envelope (`401 unauthorized`,
+  `403 origin_not_allowed`, `503 admin_not_configured`,
+  `429 rate_limited`), and `401 invalid_credentials` on wrong login.
+- Cookies require explicit origins in `CORS_ALLOW_ORIGINS` plus
+  `allow_credentials`; wildcard `*` stays credential-free. For local dev, set
+  `CORS_ALLOW_ORIGINS=http://localhost:5173` and call the API from the browser
+  with `credentials: "include"`.
+- **Behind a TLS-terminating reverse proxy**: `Secure` is also set from
+  `X-Forwarded-Proto: https` (or `ADMIN_COOKIE_SECURE=1`). `X-Forwarded-Host`
+  is deliberately not trusted by the `Origin` check, so list the public admin
+  origin in `CORS_ALLOW_ORIGINS`. A malformed `ADMIN_PASSWORD_HASH` fails closed
+  as `503 admin_not_configured`. Note that the login rate limit is per client IP
+  as seen by uvicorn — if every request arrives from one proxy IP, all admins
+  share that 8/min budget.
+
+---
+
 ## Errors
 
 An unexpected server error returns `500` with the JSON:API error envelope,
@@ -505,15 +548,18 @@ The same value is in the `X-Request-ID` response header.
 
 ## CORS
 
-Prototype configuration: no allowed origins by default (`CORS_ALLOW_ORIGINS` unset or
-empty), all methods, all headers, credentials disabled. No `access-control-allow-origin`
-header is sent until an origin is configured.
+No allowed origins by default (`CORS_ALLOW_ORIGINS` unset or empty), all methods,
+all headers, credentials disabled. No `access-control-allow-origin` header is
+sent until an origin is configured.
 
-This is deliberate — the API sets no cookies and uses no credentials, and the
-frontend runs on the same origin behind the nginx proxy. For a cross-origin client
-(the Vite dev server, or a deployed frontend on another host), set
-`CORS_ALLOW_ORIGINS` to the real frontend origin(s), comma-separated, e.g.
-`CORS_ALLOW_ORIGINS=https://aisen.example.com`. `CORS_ALLOW_ORIGINS=*` allows every origin.
+Without an explicit origin the API sets no cookies, and the frontend runs on the
+same origin behind the nginx proxy. For a cross-origin client (the Vite dev
+server, or a deployed frontend on another host), set `CORS_ALLOW_ORIGINS` to the
+real frontend origin(s), comma-separated, e.g.
+`CORS_ALLOW_ORIGINS=https://aisen.example.com`. With explicit origins,
+`allow_credentials` is enabled so the admin session cookie can cross origins;
+`CORS_ALLOW_ORIGINS=*` stays credential-free and therefore cannot be used by the
+admin dashboard.
 
 Every response also carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, and `Content-Security-Policy` header (`service/middleware.py`). docs paths `/docs`, `/redoc`, and `/openapi.json` receive relaxed CSP so Swagger UI and ReDoc can load CDN assets.
 
@@ -557,6 +603,7 @@ Useful for frontend clients written against an earlier build.
 | `/health` | `{status, documents}` | `{status, version, uptime_s}`; the data facts moved to `/ready` |
 | Readiness | — | `/ready` returns `503` with `problems` when the index is empty, non-cosine, or built with a mismatched model |
 | Ingestion failures | recorded as a failed last run, which failed readiness | `INGEST FAILED` log line only; `history.json` gains an entry only for successful runs |
+| Admin endpoints | — | `/api/v1/admin/login`, `/me`, `/logout` with HttpOnly session cookie, gated by `ADMIN_USERNAME` / `ADMIN_PASSWORD_HASH` |
 | Metadata handling | direct indexing, `KeyError` possible | missing fields become `""` |
 | LLM timeout | 20 s → 8 s | 15 s (measured: real calls run 1–7 s with a tail past 8 s) |
 | Default threshold | `0.5` (a guess) | `0.53`, then `0.60` once measured on the full 47,993-record corpus (noise ≤ 0.559, relevant phrases ≥ 0.74) |

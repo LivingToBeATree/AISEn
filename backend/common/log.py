@@ -96,6 +96,10 @@ EVENT_NAMES = frozenset({
     "service_llm_unexpected_failure",
     "service_search_completed",
     "service_missing_identity",
+    "admin_unauthorized",
+    "admin_login_failed",
+    "admin_login_succeeded",
+    "admin_logout",
 })
 
 # A run ID is scoped to one ingestion execution and copied into every log record.
