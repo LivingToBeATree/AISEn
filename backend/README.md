@@ -138,6 +138,45 @@ docker run --rm -v aisen_model_cache:/model-cache busybox chown -R "$(id -u):$(i
 — or delete it with `docker volume rm aisen_model_cache` (equivalently
 `docker compose -f docker/docker-compose.yml --env-file .env down -v`) and pay the download again.
 
+### Admin dashboard smoke test (Docker)
+
+Unit tests use fake collections and a stubbed ingestion CLI, so verify these
+against the real Compose stack before trusting the dashboard in production
+(set `ADMIN_USERNAME` and a generated `ADMIN_PASSWORD_HASH` in `.env` first with
+`python -m service.admin.auth`, and pick an explicit `CORS_ALLOW_ORIGINS`):
+
+1. `APP_UID=$(id -u) docker compose -f docker/docker-compose.yml --env-file .env up -d --build --wait` —
+   both `aisen-api` and `aisen-admin-worker-1` must stay up. The worker uses the
+   `INGEST=1` image (`aisen-tools:latest`), so `ingestion/` and
+   `ingestion.support.locking.ingest_lock` are present; with
+   `-f docker/docker-compose.gpu.yml` it receives `gpus: all` and `EMBED_DEVICE=cuda`.
+2. Check that `aisen-api` and `aisen-admin-worker-1` see the same `../data` bind
+   mount: `data/admin/overrides.json`, `data/admin/jobs/*.json`, and
+   `data/temp/.ingest.lock` must be visible from both sides. `overrides.json` is
+   `0600` on POSIX because restart-required secrets are stored there.
+3. Log in at `/api/v1/admin/login` and enqueue `run_ingest` with
+   `confirm_token: "JALANKAN INGEST"`; poll `/api/v1/admin/jobs/{id}` and watch
+   `queued → running → succeeded`. Enqueue a second job while the first runs:
+   it must return `409 job_in_progress` naming the active job and `.ingest.lock`
+   holder. Never delete `.ingest.lock` to force past that guard.
+4. Kill `aisen-admin-worker-1` mid-job and start it again: the abandoned
+   `running` record is marked `failed` on worker startup (using `worker_pid`),
+   so a fresh enqueue is possible.
+5. Change a `safe_live` key (e.g. `THRESHOLD_DEFAULT`) and confirm the next
+   `/api/v1/journals` uses it without restart; change `TZ` to an invalid zone
+   and confirm `422 restart_preflight_failed` before saving; change a
+   `restart_required` key, check `/api/v1/admin/status.pending_restart`, restart
+   the API, and verify the effective value via `/api/v1/admin/settings`.
+6. For a `rebuild_index` key (e.g. `EMBED_DTYPE`), check
+   `/api/v1/admin/status.index_mismatch`, enqueue `rebuild_index` with
+   `confirm_token: "REBUILD INDEX"`, and confirm `index_mismatch` clears after
+   the rebuild.
+7. In the browser over HTTPS (or with `ADMIN_COOKIE_SECURE=1`), verify the
+   `Secure; HttpOnly; SameSite=Strict` cookie, that `Origin` outside
+   `CORS_ALLOW_ORIGINS` returns `403`, that `GEMINI_API_KEY` and
+   `ALERT_WEBHOOK_URL` show only `configured: true/false` in `/settings` and
+   `/audit`, and that `/api/v1/admin/audit` never contains secret values.
+
 ### Ingesting without installing Python on the host
 
 The serving image does not contain the `ingestion/` package. A second Compose service,

@@ -109,6 +109,37 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  # Executes heavy jobs enqueued from /api/v1/admin/jobs. Uses the same
+  # INGEST=1 image as `tools` (so ingestion/ and its single-writer lock are
+  # present) but runs continuously and shares only ../data with the API.
+  # Run exactly one worker replica: queue mutations are cross-process locked in
+  # data/admin/jobs/, and actual ingest execution is also guarded by .ingest.lock.
+  admin-worker:
+    image: aisen-tools:latest
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      args:
+        APP_UID: ${APP_UID:-10001}
+        INGEST: "1"
+        CUDA_TAG: ${CUDA_TAG:-cpu}
+    env_file: ../.env
+    environment:
+      EMBED_DEVICE: cpu
+      TZ: ${TZ:-Asia/Jakarta}
+    volumes:
+      - ../data:/app/data
+      - model_cache:/model-cache
+    entrypoint: ["python", "-m", "service.admin.worker"]
+    depends_on:
+      - api
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
   # Polls /ready and logs only state changes, so a silent outage shows up even
   # when nobody is watching the API logs. Set ALERT_WEBHOOK_URL in .env to also
   # receive a message on Discord or any generic webhook.
