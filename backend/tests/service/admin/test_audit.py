@@ -202,6 +202,49 @@ def test_concurrent_appends_keep_lines_intact(admin_client):
     assert len(_raw_lines()) == 41  # 40 custom entries + the fixture's login
 
 
+def test_detail_is_capped_and_patterns_redacted(admin_client, monkeypatch):
+    secret = "super-secret-token"
+    monkeypatch.setenv("GEMINI_API_KEY", secret)
+    audit.record(
+        "custom",
+        actor="ops",
+        detail=(
+            f"Bearer {secret} api_key={secret} "
+            f"url=https://user:{secret}@example.com/x " + ("x" * 5000)
+        ),
+    )
+    raw = audit.audit_path().read_text(encoding="utf-8")
+    assert secret not in raw
+    assert "Bearer <redacted>" in raw
+    assert "api_key=<redacted>" in raw
+    assert "https://user:<redacted>@example.com/x" in raw
+    events = admin_client.get("/api/v1/admin/audit", params={"action": "custom"}).json()["events"]
+    detail = events[0]["detail"]
+    assert secret not in detail
+    assert detail.endswith("...")
+    assert len(detail) <= 4000
+
+
+def test_audit_rotates_by_size(admin_client, monkeypatch):
+    monkeypatch.setenv("ADMIN_AUDIT_MAX_BYTES", "700")
+    monkeypatch.setenv("ADMIN_AUDIT_MAX_FILES", "3")
+    for i in range(12):
+        audit.record("custom", actor="ops", detail=f"entry-{i}-" + ("y" * 60))
+    path = audit.audit_path()
+    assert path.exists()
+    assert path.with_name("audit.jsonl.1").exists()
+    assert not path.with_name("audit.jsonl.4").exists()
+    events = admin_client.get(
+        "/api/v1/admin/audit", params={"action": "custom", "limit": 500}
+    ).json()["events"]
+    assert events  # newest entries remain readable
+    # all stored lines are valid json
+    for p in [path, path.with_name("audit.jsonl.1"), path.with_name("audit.jsonl.2"), path.with_name("audit.jsonl.3")]:
+        if p.exists():
+            for line in p.read_text(encoding="utf-8").splitlines():
+                json.loads(line)
+
+
 def test_audit_requires_admin_and_bounds_limit(admin_client):
     assert admin_client.get("/api/v1/admin/audit").status_code == 200
     assert admin_client.get("/api/v1/admin/audit?limit=0").status_code == 422

@@ -111,14 +111,15 @@ def run_once() -> dict | None:
                 "error_type": type(exc).__name__,
             }},
         )
+        detail = audit.scrub_text(f"{type(exc).__name__}: {exc}")
         finished = jobs.update_job(
-            record["id"], status="failed", error=str(exc),
+            record["id"], status="failed", error=detail,
             progress="Gagal.", finished_at=jobs._utc_now(),
         )
         audit.record(
             "job_finished", actor="worker", key=record["action"],
             job_id=record["id"], outcome="failed", after="failed",
-            detail=str(exc),
+            detail=detail,
         )
         return finished
     log.info(
