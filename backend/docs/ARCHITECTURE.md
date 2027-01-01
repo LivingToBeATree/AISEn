@@ -29,6 +29,8 @@ Three shapes are written on one side and read on another. Neither side is comple
 
 `common/config.py::SETTINGS` (line 278, `Settings.from_env()`) is the single configuration object: a frozen `Settings` dataclass built by `from_env()`, with `validate()` rejecting impossible combinations at import time and its defaults equal to the previously hardcoded constants. `ingestion/support/settings.py::get` reads it through `_current = SETTINGS` (line 7). `GEMINI_API_KEY` and `GEMINI_MODEL` are deliberately not part of it: they are optional, read per call so tests can set and clear them, with `os.getenv` at `service/search/gemini.py:19-20` and `service/main.py:181-182,296`. `common/model_loader.py::load_embedding_model` is the one place a model is constructed: it resolves the device (`common/device.py::resolve_device`), the dtype (`resolve_dtype`) and the window (clamped to `common/model_window.py::model_windows`), and returns a `LoadedModel(model, device, dtype, window)`. `probe_window` is its torch-adjacent companion for the normalize stage, which needs the window and never a torch dtype. `service/main.py::_load_model`, `ingestion/index/build.py`, `upsert.py` and `query.py` all load through it; `common/device.py::DTYPES` aliases `common.config.EMBED_DTYPES`, so the dtype table is stated once. What must change together: a new setting is added to `Settings` in `common/config.py` and nowhere else; a change to device or dtype resolution is made in `common/device.py`, and a change to model construction in `common/model_loader.py`, which every loader reads.
 
+The serving API reads `service/admin/runtime.py::runtime_settings()`, which layers git-ignored `data/admin/overrides.json` (managed by `service/admin/overrides.py`) over `os.environ` before calling `Settings.from_env()`. That keeps `common/config.py` the single parser and validator while letting `safe_live` admin edits apply without a restart. `service/admin/catalog.py` is the single source of per-setting guidance (label, fungsi, akibat, risk level) rendered by the frontend; it also names the four apply modes enforced by `PUT /api/v1/admin/settings`. `runtime.runtime_env()` resolves env-only keys such as `GEMINI_API_KEY` from overrides or the environment without exposing their values.
+
 ## Package map
 
 ### `service/`
@@ -39,6 +41,12 @@ Three shapes are written on one side and read on another. Neither side is comple
 | `service/middleware.py` | request-id middleware, catch-all 500, media-type errors | `request_context`, `unhandled_exception`, `media_type_error` |
 | `service/openapi.py` | custom OpenAPI document | `_custom_openapi` |
 | `service/bookkeeping.py` | reads run history and the blocked-sync marker for `/ready` | `resolve_paths`, `_last_ingest`, `_last_oai_sync_failure` |
+| `service/admin/auth.py` | scrypt credentials, signed-in session map, origin check | `hash_password`, `authenticate`, `require_admin`, `sessions`, `login_limiter` |
+| `service/admin/catalog.py` | single source of setting/action guidance and risk labels | `RISK_LEVELS`, `SETTINGS_CATALOG`, `ACTIONS_CATALOG`, `catalog_payload` |
+| `service/admin/overrides.py` | atomic persistence of admin overrides under `data/admin/` | `load`, `save`, `effective_env`, `value_source` |
+| `service/admin/runtime.py` | effective settings for the running API | `runtime_settings`, `runtime_env`, `refresh` |
+| `service/admin/router.py` | admin login/logout/me/catalog/settings endpoints | `router`, `put_setting` |
+| `service/admin/validation.py` | value coercion and bounds for `PUT /settings` | `coerce_value`, `SettingsValidationError` |
 | `service/schemas.py` | response models | `JournalsDocument`, `JSONAPIErrorResponse`, `HealthResponse`, `ReadyResponse`, resource/meta models |
 | `service/examples.py` | OpenAPI examples | `JOURNAL_ERRORS`, `_example`, `_error_example` |
 | `service/jsonapi/errors.py` | JSON:API error envelope | `JSONAPI_MEDIA_TYPE`, `error_response`, `journal_query_error` |

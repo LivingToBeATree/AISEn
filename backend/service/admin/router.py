@@ -1,11 +1,15 @@
-"""Admin authentication endpoints."""
+"""Admin authentication and settings endpoints."""
 
 from __future__ import annotations
+
+import os
+from typing import Any
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+from common.config import Settings
 from service.admin.auth import (
     SESSION_COOKIE,
     AdminAuthError,
@@ -19,6 +23,14 @@ from service.admin.auth import (
     sessions,
     set_session_cookie,
 )
+from service.admin.catalog import (
+    RISK_LEVELS,
+    SETTINGS_CATALOG,
+    SPEC_BY_KEY,
+    catalog_payload,
+)
+from service.admin import overrides, runtime
+from service.admin.validation import SettingsValidationError, coerce_value
 from service.jsonapi.errors import error_response
 
 router = APIRouter(prefix="/api/v1/admin", tags=["admin"])
@@ -27,6 +39,12 @@ router = APIRouter(prefix="/api/v1/admin", tags=["admin"])
 class LoginRequest(BaseModel):
     username: str
     password: str
+
+
+class SettingUpdate(BaseModel):
+    key: str
+    value: Any = None
+    reset: bool = False
 
 
 def _client_ip(request: Request) -> str:
@@ -106,3 +124,126 @@ async def logout(
 async def me(username: str = Depends(require_admin)) -> dict:
     """Return the current admin identity, or 401 when not signed in."""
     return {"username": username}
+
+
+@router.get("/catalog")
+async def catalog(username: str = Depends(require_admin)) -> dict:
+    """Return the single source of setting/action guidance rendered by the UI."""
+    return catalog_payload()
+
+
+def _current_value(spec) -> Any:
+    """Value for a non-secret setting, serialised for JSON."""
+    if spec.field is not None:
+        value = getattr(runtime.runtime_settings(), spec.field)
+    else:
+        value = runtime.runtime_env(spec.key)
+    if isinstance(value, tuple):
+        return ", ".join(value)
+    return value
+
+
+@router.get("/settings")
+async def get_settings(username: str = Depends(require_admin)) -> dict:
+    """Return current values and sources; secrets only as `configured`."""
+    current_overrides = overrides.load()
+    entries: dict[str, dict] = {}
+    for spec in SETTINGS_CATALOG:
+        source = (
+            "override"
+            if spec.key in current_overrides
+            else "env"
+            if os.getenv(spec.key, "").strip()
+            else "default"
+        )
+        if spec.secret:
+            entries[spec.key] = {
+                "configured": bool(runtime.runtime_env(spec.key)),
+                "source": source,
+                "apply_mode": spec.risk,
+            }
+        else:
+            entries[spec.key] = {
+                "value": _current_value(spec),
+                "source": source,
+                "apply_mode": spec.risk,
+            }
+    return {"settings": entries}
+
+
+@router.put("/settings")
+async def put_setting(
+    request: Request,
+    body: SettingUpdate,
+    username: str = Depends(require_admin),
+) -> JSONResponse:
+    """Apply a `safe_live` setting immediately; other risks need a later task's flow."""
+    request_id = getattr(request.state, "request_id", "-")
+    spec = SPEC_BY_KEY.get(body.key)
+    if spec is None:
+        return error_response(
+            404, "unknown_setting", "Not Found",
+            "Setelan tidak dikenal.", None, request_id,
+        )
+    if spec.risk != "safe_live":
+        return error_response(
+            409,
+            "apply_mode_not_allowed",
+            "Conflict",
+            f"{spec.label} membutuhkan {RISK_LEVELS[spec.risk]}: {spec.effect}",
+            {"pointer": "/key"},
+            request_id,
+        )
+    if body.reset:
+        coerced = ""  # clears the override -> falls back to .env / default
+    else:
+        try:
+            coerced = coerce_value(spec, body.value)
+        except SettingsValidationError as exc:
+            return error_response(
+                422, "invalid_setting_value", "Unprocessable Entity",
+                str(exc), {"pointer": "/value"}, request_id,
+            )
+
+    # Validate cross-field rules (threshold order, SUMMARY_TOP_K <= SEARCH_N_RESULTS)
+    # before writing anything to disk.
+    if spec.field is not None and not body.reset:
+        candidate_env = dict(os.environ)
+        candidate_env.update(overrides.load())
+        candidate_env[spec.key] = coerced
+        try:
+            Settings.from_env(candidate_env)
+        except ValueError as exc:
+            return error_response(
+                422, "invalid_configuration", "Unprocessable Entity",
+                str(exc), {"pointer": "/value"}, request_id,
+            )
+
+    before = _current_value(spec)
+    overrides.save({spec.key: coerced})
+    runtime.refresh()
+    after = _current_value(spec)
+    log.info(
+        "admin setting changed",
+        extra={"event": "admin_setting_changed", "extra_data": {
+            "request_id": request_id,
+            "username": username,
+            "key": spec.key,
+            "risk": spec.risk,
+            "before": before,
+            "after": after,
+        }},
+    )
+    return JSONResponse({
+        "status": "ok",
+        "key": spec.key,
+        "value": after,
+        "risk": spec.risk,
+        "risk_label": RISK_LEVELS[spec.risk],
+        "applied": True,
+        "message": (
+            "Penimpaan admin dihapus; nilai kembali ke .env / bawaan."
+            if body.reset
+            else "Perubahan langsung berlaku."
+        ),
+    })

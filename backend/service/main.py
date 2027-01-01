@@ -24,8 +24,10 @@ from common.config import SETTINGS
 from common.model_loader import load_embedding_model
 
 from service import bookkeeping, schemas
+from service.admin import runtime
 from service.admin.auth import AdminAuthError
 from service.admin.router import router as admin_router
+from service.admin.runtime import runtime_settings
 from service.bookkeeping import _last_ingest, _last_oai_sync_failure
 from service.jsonapi import params as jsonapi_params
 from service.jsonapi.errors import error_response
@@ -68,23 +70,26 @@ def _uptime_seconds(target_app: FastAPI) -> float | None:
 
 
 def _log_configuration() -> None:
+    s = runtime_settings()
     log.info(
         "configuration",
         extra={"event": "service_configuration", "extra_data": {
-            "model": SETTINGS.model_name,
-            "collection": SETTINGS.collection_name,
-            "db": SETTINGS.db_path,
-            "n_results": SETTINGS.n_results,
-            "threshold": SETTINGS.threshold_default,
-            "llm_timeout": "{}s".format(SETTINGS.llm_timeout_seconds),
-            "log_level": SETTINGS.log_level,
-            "log_format": SETTINGS.log_format,
+            "model": s.model_name,
+            "collection": s.collection_name,
+            "db": s.db_path,
+            "n_results": s.n_results,
+            "threshold": s.threshold_default,
+            "summary_enabled": s.summary_enabled,
+            "llm_timeout": "{}s".format(s.llm_timeout_seconds),
+            "log_level": s.log_level,
+            "log_format": s.log_format,
         }},
     )
 
 
 def _log_collection_health(collection, health) -> None:
     """Emit one startup warning per problem `check_collection` found."""
+    s = runtime_settings()
     metadata = collection.metadata or {}
     for problem in health.problems:
         if problem == "collection unavailable":
@@ -94,7 +99,7 @@ def _log_collection_health(collection, health) -> None:
                 "collection is EMPTY, every search will return no_results even "
                 "though the startup checks pass",
                 extra={"event": "service_collection_empty", "extra_data": {
-                    "collection": SETTINGS.collection_name,
+                    "collection": s.collection_name,
                     "fix": "python -m ingestion --all (or the tools profile)",
                 }},
             )
@@ -102,7 +107,7 @@ def _log_collection_health(collection, health) -> None:
             log.warning(
                 "collection does not use cosine space, similarity scores are meaningless",
                 extra={"event": "service_collection_metric_mismatch", "extra_data": {
-                    "collection": SETTINGS.collection_name,
+                    "collection": s.collection_name,
                     "hnsw_space": metadata.get("hnsw:space") or "unset",
                 }},
             )
@@ -111,9 +116,9 @@ def _log_collection_health(collection, health) -> None:
                 "collection was built with a different model, re-run "
                 "`python -m ingestion --index`",
                 extra={"event": "service_collection_model_mismatch", "extra_data": {
-                    "collection": SETTINGS.collection_name,
+                    "collection": s.collection_name,
                     "built_with": metadata.get("embedding_model"),
-                    "embedding_model": SETTINGS.model_name,
+                    "embedding_model": s.model_name,
                 }},
             )
         elif problem.startswith("collection built embed_dtype"):
@@ -121,9 +126,9 @@ def _log_collection_health(collection, health) -> None:
                 "collection was built with a different weight dtype, re-run "
                 "`python -m ingestion --index`",
                 extra={"event": "service_collection_dtype_mismatch", "extra_data": {
-                    "collection": SETTINGS.collection_name,
+                    "collection": s.collection_name,
                     "built_with": metadata.get("embed_dtype"),
-                    "embed_dtype": SETTINGS.embed_dtype,
+                    "embed_dtype": s.embed_dtype,
                 }},
             )
         elif problem.startswith("collection built window"):
@@ -131,28 +136,29 @@ def _log_collection_health(collection, health) -> None:
                 "collection was built with a different token window, re-run "
                 "`python -m ingestion --index`",
                 extra={"event": "service_collection_window_mismatch", "extra_data": {
-                    "collection": SETTINGS.collection_name,
+                    "collection": s.collection_name,
                     "built_with": metadata.get("embed_max_seq_length"),
-                    "embed_max_seq_length": SETTINGS.embed_max_seq_length,
+                    "embed_max_seq_length": s.embed_max_seq_length,
                 }},
             )
 
 
 def _open_collection(target_app: FastAPI) -> None:
     """Open the Chroma collection and warn about anything that would make scores meaningless."""
+    s = runtime_settings()
     # Log before touching the DB: on a network share (e.g. \\wsl.localhost from
     # Windows) SQLite can hang silently, and this line marks where it stopped.
-    log.info("opening database", extra={"event": "service_database_opening", "extra_data": {"path": SETTINGS.db_path}})
-    client = chromadb.PersistentClient(path=SETTINGS.db_path)
+    log.info("opening database", extra={"event": "service_database_opening", "extra_data": {"path": s.db_path}})
+    client = chromadb.PersistentClient(path=s.db_path)
 
     try:
         target_app.state.collection = client.get_collection(
-            name=SETTINGS.collection_name
+            name=s.collection_name
         )
     except chromadb.errors.NotFoundError as exc:
         raise RuntimeError(
-            f"ChromaDB collection '{SETTINGS.collection_name}' was not found in "
-            f"'{SETTINGS.db_path}'. Check CHROMA_DB_PATH and run "
+            f"ChromaDB collection '{s.collection_name}' was not found in "
+            f"'{s.db_path}'. Check CHROMA_DB_PATH and run "
             "`python -m ingestion --all` first."
         ) from exc
 
@@ -162,8 +168,8 @@ def _open_collection(target_app: FastAPI) -> None:
         "database ready",
         extra={"event": "service_database_ready", "extra_data": {
             "documents": health.documents,
-            "collection": SETTINGS.collection_name,
-            "path": SETTINGS.db_path,
+            "collection": s.collection_name,
+            "path": s.db_path,
         }},
     )
     _log_collection_health(collection, health)
@@ -171,10 +177,11 @@ def _open_collection(target_app: FastAPI) -> None:
 
 def _load_model(target_app: FastAPI) -> None:
     """Create the embedding model and pick up the optional LLM configuration."""
+    s = runtime_settings()
     log.info(
         "loading model",
         extra={"event": "service_model_loading", "extra_data": {
-            "model": SETTINGS.model_name,
+            "model": s.model_name,
             "note": "the first download can take a while",
         }},
     )
@@ -184,10 +191,10 @@ def _load_model(target_app: FastAPI) -> None:
     # loader is the same one ingestion uses: corpus and queries must agree on
     # device, dtype and window.
     loaded = load_embedding_model(
-        SETTINGS.model_name,
-        requested_device=SETTINGS.embed_device,
-        requested_dtype=SETTINGS.embed_dtype,
-        max_seq_length=SETTINGS.embed_max_seq_length,
+        s.model_name,
+        requested_device=s.embed_device,
+        requested_dtype=s.embed_dtype,
+        max_seq_length=s.embed_max_seq_length,
     )
     target_app.state.model = loaded.model
     target_app.state.model_window = loaded.window
@@ -195,7 +202,7 @@ def _load_model(target_app: FastAPI) -> None:
     log.info(
         "model ready",
         extra={"event": "service_model_ready", "extra_data": {
-            "model": SETTINGS.model_name,
+            "model": s.model_name,
             "device": loaded.device,
             "dtype": loaded.dtype,
             "max_seq_length": loaded.window[0],
@@ -204,8 +211,8 @@ def _load_model(target_app: FastAPI) -> None:
     )
     target_app.state.summarize = GeminiSummary()
 
-    gemini_model = os.getenv("GEMINI_MODEL")
-    if not (os.getenv("GEMINI_API_KEY") and gemini_model):
+    gemini_model = runtime.runtime_env("GEMINI_MODEL")
+    if not (runtime.runtime_env("GEMINI_API_KEY") and gemini_model):
         log.warning(
             "AI summaries disabled, the API returns the journal list only",
             extra={"event": "service_llm_summaries_disabled", "extra_data": {"reason": "GEMINI_API_KEY / GEMINI_MODEL are not set"}},
@@ -217,6 +224,7 @@ def _load_model(target_app: FastAPI) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.started_at = time.monotonic()
+    runtime.refresh()
     _log_configuration()
     _open_collection(app)
     _load_model(app)
@@ -328,18 +336,19 @@ def ready() -> JSONResponse:
 
     effective, ceiling = getattr(app.state, "model_window", (None, None))
     collection_metadata = getattr(collection, "metadata", None) or {}
+    s = runtime_settings()
     payload = {
         "status": "ok" if not problems else "not_ready",
         "documents": documents,
         "metric": health.metric,
-        "model": SETTINGS.model_name,
+        "model": s.model_name,
         "max_seq_length": effective,
         "max_position_embeddings": ceiling,
         # What this process was asked for, next to what the vectors were built
         # with. The `collection_*` pair is null on a collection that predates
         # the keys: unknown, not wrong, so it is reported and not a problem.
-        "embed_dtype": SETTINGS.embed_dtype,
-        "embed_max_seq_length": SETTINGS.embed_max_seq_length,
+        "embed_dtype": s.embed_dtype,
+        "embed_max_seq_length": s.embed_max_seq_length,
         "collection_embed_dtype": collection_metadata.get("embed_dtype"),
         "collection_embed_max_seq_length": collection_metadata.get(
             "embed_max_seq_length"
@@ -347,7 +356,7 @@ def ready() -> JSONResponse:
         "version": APP_VERSION,
         "uptime_s": _uptime_seconds(app),
         "llm_configured": bool(
-            os.getenv("GEMINI_API_KEY") and os.getenv("GEMINI_MODEL")
+            runtime.runtime_env("GEMINI_API_KEY") and runtime.runtime_env("GEMINI_MODEL")
         ),
         "last_ingest": last_ingest,
         "oai_sync_failure": oai_sync_failure,
@@ -358,6 +367,9 @@ def ready() -> JSONResponse:
 
 @app.get("/api/v1/journals")
 async def journals(request: Request):
+    s = runtime_settings()
+    _request_limiter.limit = s.rate_limit_per_minute
+    _llm_limiter.limit = s.rate_limit_llm_per_minute
     client_ip = _client_ip(request)
     allowed, retry_after = _request_limiter.check(client_ip)
     if not allowed:
@@ -367,7 +379,7 @@ async def journals(request: Request):
             extra={"event": "service_rate_limited", "extra_data": {
                 "request_id": request_id,
                 "client_ip": client_ip,
-                "limit": SETTINGS.rate_limit_per_minute,
+                "limit": s.rate_limit_per_minute,
             }},
         )
         return error_response(
@@ -395,7 +407,7 @@ async def journals(request: Request):
     raw = await run_in_threadpool(
         app.state.collection.query,
         query_embeddings=[embedding.tolist()],
-        n_results=SETTINGS.n_results,
+        n_results=s.n_results,
         include=["metadatas", "distances"],
     )
 
@@ -411,6 +423,9 @@ async def journals(request: Request):
     if not results:
         status = "no_results"
         best_score, guidance = _no_results_hints(params.threshold, distances)
+    elif not s.summary_enabled:
+        status = "list_only"
+        summary_error = "Ringkasan AI dinonaktifkan oleh admin."
     else:
         llm_allowed, _ = _llm_limiter.check(client_ip)
         if not llm_allowed:
@@ -424,8 +439,8 @@ async def journals(request: Request):
                     app.state.summarize,
                     params.q,
                     results,
-                    SETTINGS.llm_timeout_seconds,
-                    SETTINGS.summary_top_k,
+                    s.llm_timeout_seconds,
+                    s.summary_top_k,
                 )
                 status = "full"
             except SummaryError as exc:
