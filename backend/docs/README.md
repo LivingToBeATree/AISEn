@@ -9,7 +9,7 @@ Where each document lives, who it is for, and which file's code it must match.
 | Running or deploying the backend | [backend/README.md](../README.md#quick-start-local) |
 | Calling the API from a client | [API.md](API.md) |
 | Building or repairing the data pipeline | [DATA.md](DATA.md) |
-| Changing backend code | [ARCHITECTURE.md](ARCHITECTURE.md), [TESTING.md](TESTING.md), [CONTRIBUTING.md](CONTRIBUTING.md) |
+| Changing backend code | [root CONTRIBUTING.md](../../CONTRIBUTING.md), [ARCHITECTURE.md](ARCHITECTURE.md), [TESTING.md](TESTING.md) |
 | Operating backend | [OPERATIONS.md](OPERATIONS.md) |
 | Working as an AI agent | [backend/AGENTS.md](../AGENTS.md) |
 
@@ -32,4 +32,6 @@ A fact is stated in one place and linked from anywhere else. When the code and a
 | [../AGENTS.md](../AGENTS.md) | the import rule and the invariants across `common/`, `service/`, `ingestion/` |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | the import graph (`service/` never imports `ingestion/`) |
 | [TESTING.md](TESTING.md) | `backend/tests/`, `backend/pyproject.toml`, `.github/workflows/tests.yml` |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | `ingestion/cli/`, `service/main.py`, `service/jsonapi/`, `service/schemas.py` |
+
+Repo orientation and the backend change sequence live in
+[root CONTRIBUTING.md](../../CONTRIBUTING.md).
